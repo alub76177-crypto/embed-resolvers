@@ -1,0 +1,50 @@
+{
+  "version": "1.0.0",
+  "providers": [
+    {
+      "id": "vidbolt",
+      "name": "VidBolt",
+      "script": "vidbolt.js",
+      "domains": ["vidbolt.pro", "vidbolt.xyz"],
+      "priority": 1,
+      "enabled": true,
+      "useIframeWrapper": true
+    },
+    {
+      "id": "vidrift",
+      "name": "Vidrift",
+      "script": "vidrift.js",
+      "domains": ["vidrift.net", "vidrift.pro"],
+      "priority": 2,
+      "enabled": true,
+      "useIframeWrapper": false
+    },
+    {
+      "id": "screenscape",
+      "name": "Screenscape",
+      "script": "screenscape.js",
+      "domains": ["screenscape.fun", "screenscape.me"],
+      "priority": 3,
+      "enabled": true,
+      "useIframeWrapper": false
+    },
+    {
+      "id": "embed2",
+      "name": "2Embed",
+      "script": "embed2.js",
+      "domains": ["2embed.stream", "2embed.cc", "nontongo.win"],
+      "priority": 4,
+      "enabled": true,
+      "useIframeWrapper": false
+    },
+    {
+      "id": "universal",
+      "name": "Universal",
+      "script": "universal.js",
+      "domains": ["*"],
+      "priority": 99,
+      "enabled": true,
+      "useIframeWrapper": false
+    }
+  ]
+}
