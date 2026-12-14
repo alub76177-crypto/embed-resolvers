@@ -10,15 +10,17 @@
       "enabled": true,
       "useIframeWrapper": true
     },
-    {
+        {
       "id": "vidrift",
       "name": "Vidrift",
       "script": "vidrift.js",
-      "domains": ["vidrift.net", "vidrift.pro"],
+      "version": 1,
+      "domains": ["vidrift.net", "embed.vidrift.net"],
       "priority": 2,
       "enabled": true,
       "useIframeWrapper": false
-    },
+    }
+
     {
       "id": "screenscape",
       "name": "Screenscape",
