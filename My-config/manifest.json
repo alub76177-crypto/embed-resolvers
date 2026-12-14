@@ -1,0 +1,36 @@
+{
+  "baseUrl": "https://raw.githubusercontent.com/alub76177-crypto/embed-resolvers/main/My-config",
+  "scriptsPath": "scripts",
+  "providers": [
+    {
+      "id": "vidbolt",
+      "name": "VidBolt",
+      "script": "vidbolt.js",
+      "version": 1,
+      "domains": ["vidbolt.pro", "vidbolt.xyz"],
+      "priority": 1,
+      "enabled": true,
+      "useIframeWrapper": true
+    },
+    {
+      "id": "screenscape",
+      "name": "Screenscape",
+      "script": "screenscape.js",
+      "version": 1,
+      "domains": ["screenscape.fun", "vidrift.net"],
+      "priority": 2,
+      "enabled": true,
+      "useIframeWrapper": false
+    },
+    {
+      "id": "universal",
+      "name": "Universal",
+      "script": "universal.js",
+      "version": 1,
+      "domains": ["*"],
+      "priority": 99,
+      "enabled": true,
+      "useIframeWrapper": false
+    }
+  ]
+}
