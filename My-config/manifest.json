@@ -19,7 +19,7 @@
       "priority": 2,
       "enabled": true,
       "useIframeWrapper": false
-    }
+    }, 
 
     {
       "id": "screenscape",
