@@ -4,6 +4,7 @@
 
   const seenStreams = new Set();
   const seenServers = new Set();
+  let initialMasterUrl = '';
 
   function pushMedia(url, type, label) {
     if (!url || typeof url !== 'string') return;
@@ -24,38 +25,51 @@
     try { AndroidBridge.onServer(String(id || clean), clean, Boolean(isSelected)); } catch (_) {}
   }
 
-  function scanEmbedMeta() {
+  function scanEmbedMeta(targetServer) {
     const meta = window.embedMeta;
     if (!meta || typeof meta !== 'object') return;
 
-    if (meta.bigbangUrl) {
-      pushServer('bigbang', 'BigBang', true);
-      pushMedia(meta.bigbangUrl, 'stream', 'BigBang');
+    if (meta.bigbangUrl) initialMasterUrl = meta.bigbangUrl;
+
+    const tgt = (targetServer || '').toLowerCase();
+
+    // Always register server names for the dropdown
+    if (meta.bigbangUrl) pushServer('bigbang', 'BigBang', !tgt);
+    if (meta.evionUrl) pushServer('evion', 'Evion', false);
+    if (meta.vexonUrl) pushServer('vexon', 'Vexon', false);
+    if (Array.isArray(meta.orionStreams)) {
+      meta.orionStreams.forEach((s, i) => {
+        const label = (s && (s.name || s.label || s.server)) || ('Orion ' + (i + 1));
+        pushServer('orion_' + i, label, false);
+      });
     }
-    if (meta.evionUrl) {
-      pushServer('evion', 'Evion', false);
+
+    // Only emit media matching targetServer (or BigBang on initial load)
+    if (!tgt || tgt.includes('bigbang')) {
+      if (meta.bigbangUrl) pushMedia(meta.bigbangUrl, 'stream', 'BigBang');
+      if (Array.isArray(meta.bigbangSubtitles)) {
+        meta.bigbangSubtitles.forEach(s => {
+          if (s && s.url) pushMedia(s.url, 'sub', 'BigBang|' + (s.label || s.lang || ''));
+        });
+      }
+    }
+    if (meta.evionUrl && (!tgt || tgt.includes('evion'))) {
       pushMedia(meta.evionUrl, 'stream', 'Evion');
     }
-    if (meta.vexonUrl) {
-      pushServer('vexon', 'Vexon', false);
+    if (meta.vexonUrl && (!tgt || tgt.includes('vexon'))) {
       pushMedia(meta.vexonUrl, 'stream', 'Vexon');
     }
     if (Array.isArray(meta.orionStreams)) {
       meta.orionStreams.forEach((s, i) => {
         const label = (s && (s.name || s.label || s.server)) || ('Orion ' + (i + 1));
-        pushServer('orion_' + i, label, false);
-        if (s && s.url) pushMedia(s.url, 'stream', label);
-      });
-    }
-    if (Array.isArray(meta.bigbangSubtitles)) {
-      meta.bigbangSubtitles.forEach(s => {
-        if (s && s.url) pushMedia(s.url, 'sub', s.label || s.lang || '');
+        if (s && s.url && (!tgt || label.toLowerCase().includes(tgt))) {
+          pushMedia(s.url, 'stream', label);
+        }
       });
     }
   }
 
   function scanDomServers(targetServer) {
-    // 1. Open server drawer/dropdown if closed
     if (!window.__vrMenuOpened) {
       const btn = document.querySelector(
         'button[aria-label*="server" i], button[title*="server" i], button[aria-label*="source" i], [class*="server" i] button, button:has(svg)'
@@ -69,7 +83,6 @@
       }
     }
 
-    // 2. Read all visible server buttons/items matching browser UI
     const candidates = document.querySelectorAll(
       '[data-server], [data-provider], [data-source], [role="menuitem"], [role="option"], [class*="server" i] button, [class*="server" i] [role="button"], [class*="source" i] button'
     );
@@ -82,12 +95,13 @@
 
       if (targetServer && label.toLowerCase().includes(targetServer.toLowerCase()) && !window.__vrClickedTarget) {
         window.__vrClickedTarget = true;
+        window.__vrClickTime = Date.now();
         try { el.click(); } catch (_) {}
       }
     });
   }
 
-  function hookNetwork() {
+  function hookNetwork(targetServer) {
     if (window.__vrNetHooked) return;
     window.__vrNetHooked = true;
 
@@ -100,6 +114,7 @@
           if (reqUrl.includes('/api/')) {
             res.clone().json().then(data => {
               if (!data || typeof data !== 'object') return;
+              const srv = targetServer || data.server || data.provider || data.name || '';
               const list = Array.isArray(data) ? data : (data.sources || data.servers || data.providers || data.streams || []);
               if (Array.isArray(list)) {
                 list.forEach((item, i) => {
@@ -107,10 +122,24 @@
                   const sName = item.name || item.label || item.server || item.provider || item.title;
                   const sUrl = item.url || item.file || item.src || item.streamUrl;
                   if (sName) pushServer(item.id || i, sName, Boolean(item.selected || item.active));
-                  if (sUrl) pushMedia(sUrl, 'stream', sName || '');
+                  if (sUrl && (!targetServer || (sName && sName.toLowerCase().includes(targetServer.toLowerCase())))) {
+                    pushMedia(sUrl, 'stream', sName || srv);
+                  }
                 });
               }
-              if (data.url && data.server) pushMedia(data.url, 'stream', data.server);
+              const directStream = data.url || data.streamUrl || data.file;
+              if (directStream && typeof directStream === 'string' && directStream.includes('.m3u8')) {
+                if (!targetServer || window.__vrClickedTarget) {
+                  pushMedia(directStream, 'stream', srv);
+                }
+              }
+              const subs = data.subtitles || data.tracks || [];
+              if (Array.isArray(subs)) {
+                subs.forEach(sub => {
+                  const subUrl = sub && (sub.url || sub.file || sub.src);
+                  if (subUrl) pushMedia(subUrl, 'sub', (srv ? srv + '|' : '') + (sub.label || sub.lang || ''));
+                });
+              }
             }).catch(() => {});
           }
         } catch (_) {}
@@ -122,12 +151,19 @@
   window.__SiteResolver = {
     prepareUrl: (rawUrl) => rawUrl,
     tick(targetServer) {
-      hookNetwork();
-      scanEmbedMeta();
+      hookNetwork(targetServer);
+      scanEmbedMeta(targetServer);
       scanDomServers(targetServer);
 
+      // If switching servers, wait at least 1200ms after clicking so we don't grab the old BigBang <video> src
+      if (targetServer && (!window.__vrClickedTarget || (Date.now() - (window.__vrClickTime || 0)) < 1200)) {
+        return;
+      }
+
       document.querySelectorAll('video, source').forEach(v => {
-        if (v.src) pushMedia(v.src, 'stream', '');
+        if (v.src && (!targetServer || v.src !== initialMasterUrl)) {
+          pushMedia(v.src, 'stream', targetServer || '');
+        }
       });
     }
   };
