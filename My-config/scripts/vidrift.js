@@ -2,86 +2,132 @@
   if (window.__VidriftLoaded) return;
   window.__VidriftLoaded = true;
 
+  const seenStreams = new Set();
+  const seenServers = new Set();
+
   function pushMedia(url, type, label) {
     if (!url || typeof url !== 'string') return;
     if (url.startsWith('blob:') || url.startsWith('data:')) return;
+    const key = type + '|' + url + '|' + (label || '');
+    if (seenStreams.has(key)) return;
+    seenStreams.add(key);
     try { AndroidBridge.onMedia(url, type, label || ''); } catch (_) {}
+  }
+
+  function pushServer(id, name, isSelected) {
+    const clean = (name || '').trim().replace(/\s+/g, ' ');
+    if (!clean || clean.length < 2 || clean.length > 35) return;
+    if (/^(play|pause|settings|quality|subtitles|cc|audio|auto|1080p|720p|480p|360p|close|cancel)$/i.test(clean)) return;
+    const k = clean.toLowerCase();
+    if (seenServers.has(k)) return;
+    seenServers.add(k);
+    try { AndroidBridge.onServer(String(id || clean), clean, Boolean(isSelected)); } catch (_) {}
   }
 
   function scanEmbedMeta() {
     const meta = window.embedMeta;
-    if (!meta || typeof meta !== 'object') return false;
+    if (!meta || typeof meta !== 'object') return;
 
-    let found = false;
     if (meta.bigbangUrl) {
+      pushServer('bigbang', 'BigBang', true);
       pushMedia(meta.bigbangUrl, 'stream', 'BigBang');
-      found = true;
-    }
-    if (meta.bigbangFallback) {
-      pushMedia(meta.bigbangFallback, 'stream', 'BigBang Fallback');
-      found = true;
     }
     if (meta.evionUrl) {
+      pushServer('evion', 'Evion', false);
       pushMedia(meta.evionUrl, 'stream', 'Evion');
-      found = true;
     }
     if (meta.vexonUrl) {
+      pushServer('vexon', 'Vexon', false);
       pushMedia(meta.vexonUrl, 'stream', 'Vexon');
-      found = true;
+    }
+    if (Array.isArray(meta.orionStreams)) {
+      meta.orionStreams.forEach((s, i) => {
+        const label = (s && (s.name || s.label || s.server)) || ('Orion ' + (i + 1));
+        pushServer('orion_' + i, label, false);
+        if (s && s.url) pushMedia(s.url, 'stream', label);
+      });
     }
     if (Array.isArray(meta.bigbangSubtitles)) {
       meta.bigbangSubtitles.forEach(s => {
         if (s && s.url) pushMedia(s.url, 'sub', s.label || s.lang || '');
       });
     }
-    return found;
+  }
+
+  function scanDomServers(targetServer) {
+    // 1. Open server drawer/dropdown if closed
+    if (!window.__vrMenuOpened) {
+      const btn = document.querySelector(
+        'button[aria-label*="server" i], button[title*="server" i], button[aria-label*="source" i], [class*="server" i] button, button:has(svg)'
+      );
+      if (btn) {
+        const txt = (btn.textContent || btn.getAttribute('aria-label') || '').toLowerCase();
+        if (txt.includes('server') || txt.includes('source') || txt.includes('bigbang') || txt.includes('provider')) {
+          window.__vrMenuOpened = true;
+          try { btn.click(); } catch (_) {}
+        }
+      }
+    }
+
+    // 2. Read all visible server buttons/items matching browser UI
+    const candidates = document.querySelectorAll(
+      '[data-server], [data-provider], [data-source], [role="menuitem"], [role="option"], [class*="server" i] button, [class*="server" i] [role="button"], [class*="source" i] button'
+    );
+    candidates.forEach((el, idx) => {
+      const label = (el.getAttribute('data-server') || el.getAttribute('data-provider') || el.textContent || '').trim();
+      const selected = el.getAttribute('aria-selected') === 'true' ||
+        el.getAttribute('aria-checked') === 'true' ||
+        /active|selected|current/i.test(el.className || '');
+      pushServer(el.getAttribute('data-id') || idx, label, selected);
+
+      if (targetServer && label.toLowerCase().includes(targetServer.toLowerCase()) && !window.__vrClickedTarget) {
+        window.__vrClickedTarget = true;
+        try { el.click(); } catch (_) {}
+      }
+    });
+  }
+
+  function hookNetwork() {
+    if (window.__vrNetHooked) return;
+    window.__vrNetHooked = true;
+
+    if (window.fetch) {
+      const origFetch = window.fetch;
+      window.fetch = async function (...args) {
+        const res = await origFetch.apply(this, args);
+        try {
+          const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+          if (reqUrl.includes('/api/')) {
+            res.clone().json().then(data => {
+              if (!data || typeof data !== 'object') return;
+              const list = Array.isArray(data) ? data : (data.sources || data.servers || data.providers || data.streams || []);
+              if (Array.isArray(list)) {
+                list.forEach((item, i) => {
+                  if (!item || typeof item !== 'object') return;
+                  const sName = item.name || item.label || item.server || item.provider || item.title;
+                  const sUrl = item.url || item.file || item.src || item.streamUrl;
+                  if (sName) pushServer(item.id || i, sName, Boolean(item.selected || item.active));
+                  if (sUrl) pushMedia(sUrl, 'stream', sName || '');
+                });
+              }
+              if (data.url && data.server) pushMedia(data.url, 'stream', data.server);
+            }).catch(() => {});
+          }
+        } catch (_) {}
+        return res;
+      };
+    }
   }
 
   window.__SiteResolver = {
     prepareUrl: (rawUrl) => rawUrl,
     tick(targetServer) {
-      // 1. Direct window.embedMeta extraction (0ms wait)
+      hookNetwork();
       scanEmbedMeta();
+      scanDomServers(targetServer);
 
-      // 2. Fallback: scan inline script text if window.embedMeta isn't attached yet
-      if (!window.__vrInlineScanned) {
-        const scripts = document.querySelectorAll('script:not([src])');
-        for (const s of scripts) {
-          const txt = s.textContent || '';
-          if (txt.includes('bigbangUrl') || txt.includes('.m3u8')) {
-            window.__vrInlineScanned = true;
-            const m3u8Matches = txt.replace(/\\\//g, '/').match(/https?:\/\/[^\s"'\\<>]+\.m3u8(?:\?[^\s"'\\<>]*)?/gi);
-            if (m3u8Matches) {
-              m3u8Matches.forEach((u, idx) => pushMedia(u, 'stream', idx === 0 ? 'BigBang' : 'Backup ' + idx));
-            }
-            const vttMatches = txt.replace(/\\\//g, '/').match(/https?:\/\/[^\s"'\\<>]+\.(?:vtt|srt)(?:\?[^\s"'\\<>]*)?/gi);
-            if (vttMatches) {
-              vttMatches.forEach(u => pushMedia(u, 'sub', ''));
-            }
-          }
-        }
-      }
-
-      // 3. Hook fetch/XHR for API responses (/api/source/)
-      if (!window.__vrNetHooked && window.fetch) {
-        window.__vrNetHooked = true;
-        const origFetch = window.fetch;
-        window.fetch = async function (...args) {
-          const res = await origFetch.apply(this, args);
-          try {
-            res.clone().text().then(txt => {
-              const clean = txt.replace(/\\\//g, '/');
-              const streams = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:m3u8|mp4|mpd)(?:\?[^\s"'\\<>]*)?/gi);
-              if (streams) streams.forEach(u => pushMedia(u, 'stream', 'Vidrift API'));
-            }).catch(() => {});
-          } catch (_) {}
-          return res;
-        };
-      }
-
-      // 4. DOM video/source fallback
       document.querySelectorAll('video, source').forEach(v => {
-        if (v.src) pushMedia(v.src, 'stream', 'Default');
+        if (v.src) pushMedia(v.src, 'stream', '');
       });
     }
   };
