@@ -9,20 +9,57 @@
   function pushMedia(url, type, label) {
     if (!url || typeof url !== 'string') return;
     if (url.startsWith('blob:') || url.startsWith('data:')) return;
-    const key = type + '|' + url + '|' + (label || '');
+    const clean = url.replace(/\\\//g, '/').trim();
+    const key = type + '|' + clean + '|' + (label || '');
     if (seenStreams.has(key)) return;
     seenStreams.add(key);
-    try { AndroidBridge.onMedia(url, type, label || ''); } catch (_) {}
+    try { AndroidBridge.onMedia(clean, type, label || ''); } catch (_) {}
   }
 
   function pushServer(id, name, isSelected) {
     const clean = (name || '').trim().replace(/\s+/g, ' ');
     if (!clean || clean.length < 2 || clean.length > 35) return;
-    if (/^(play|pause|settings|quality|subtitles|cc|audio|auto|1080p|720p|480p|360p|close|cancel)$/i.test(clean)) return;
+    if (/^(play|pause|settings|quality|subtitles|cc|audio|auto|1080p|720p|480p|360p|close|cancel|server|servers|source|sources)$/i.test(clean)) return;
     const k = clean.toLowerCase();
     if (seenServers.has(k)) return;
     seenServers.add(k);
     try { AndroidBridge.onServer(String(id || clean), clean, Boolean(isSelected)); } catch (_) {}
+  }
+
+  function dispatchRealClick(el) {
+    if (!el) return;
+    try {
+      const rect = el.getBoundingClientRect();
+      const x = rect.left + (rect.width / 2 || 5);
+      const y = rect.top + (rect.height / 2 || 5);
+      ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(evtType => {
+        el.dispatchEvent(new MouseEvent(evtType, {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX: x,
+          clientY: y
+        }));
+      });
+      if (typeof el.click === 'function') el.click();
+    } catch (_) {}
+  }
+
+  function extractUrlsFromText(rawText, label) {
+    if (!rawText || typeof rawText !== 'string') return;
+    const clean = rawText.replace(/\\\//g, '/');
+    const streams = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:m3u8|mp4|mpd|mkv)(?:\?[^\s"'\\<>]*)?/gi);
+    if (streams) {
+      streams.forEach(u => {
+        if (!u.includes('.ts') && !u.includes('.m4s')) {
+          pushMedia(u, 'stream', label || '');
+        }
+      });
+    }
+    const subs = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:vtt|srt)(?:\?[^\s"'\\<>]*)?/gi);
+    if (subs) {
+      subs.forEach(u => pushMedia(u, 'sub', (label ? label + '|' : '') + 'Subtitle'));
+    }
   }
 
   function scanEmbedMeta(targetServer) {
@@ -30,10 +67,8 @@
     if (!meta || typeof meta !== 'object') return;
 
     if (meta.bigbangUrl) initialMasterUrl = meta.bigbangUrl;
-
     const tgt = (targetServer || '').toLowerCase();
 
-    // Always register server names for the dropdown
     if (meta.bigbangUrl) pushServer('bigbang', 'BigBang', !tgt);
     if (meta.evionUrl) pushServer('evion', 'Evion', false);
     if (meta.vexonUrl) pushServer('vexon', 'Vexon', false);
@@ -44,7 +79,6 @@
       });
     }
 
-    // Only emit media matching targetServer (or BigBang on initial load)
     if (!tgt || tgt.includes('bigbang')) {
       if (meta.bigbangUrl) pushMedia(meta.bigbangUrl, 'stream', 'BigBang');
       if (Array.isArray(meta.bigbangSubtitles)) {
@@ -70,82 +104,107 @@
   }
 
   function scanDomServers(targetServer) {
+    // 1. Keep trying to open server drawer until server items appear
+    const allButtons = Array.from(document.querySelectorAll('button, [role="button"]'));
     if (!window.__vrMenuOpened) {
-      const btn = document.querySelector(
-        'button[aria-label*="server" i], button[title*="server" i], button[aria-label*="source" i], [class*="server" i] button, button:has(svg)'
-      );
-      if (btn) {
-        const txt = (btn.textContent || btn.getAttribute('aria-label') || '').toLowerCase();
-        if (txt.includes('server') || txt.includes('source') || txt.includes('bigbang') || txt.includes('provider')) {
-          window.__vrMenuOpened = true;
-          try { btn.click(); } catch (_) {}
-        }
+      const opener = allButtons.find(b => {
+        const t = (b.textContent || b.getAttribute('aria-label') || b.getAttribute('title') || '').toLowerCase();
+        return t.includes('server') || t.includes('source') || t.includes('provider') || t.includes('bigbang');
+      });
+      if (opener) {
+        window.__vrMenuOpened = true;
+        dispatchRealClick(opener);
       }
     }
 
-    const candidates = document.querySelectorAll(
-      '[data-server], [data-provider], [data-source], [role="menuitem"], [role="option"], [class*="server" i] button, [class*="server" i] [role="button"], [class*="source" i] button'
+    // 2. Scan all clickable server items in DOM
+    const items = document.querySelectorAll(
+      '[data-server], [data-provider], [data-source], [role="menuitem"], [role="option"], [class*="server" i] button, [class*="server" i] [role="button"], [class*="source" i] button, [class*="provider" i] button'
     );
-    candidates.forEach((el, idx) => {
+    items.forEach((el, idx) => {
       const label = (el.getAttribute('data-server') || el.getAttribute('data-provider') || el.textContent || '').trim();
       const selected = el.getAttribute('aria-selected') === 'true' ||
         el.getAttribute('aria-checked') === 'true' ||
         /active|selected|current/i.test(el.className || '');
       pushServer(el.getAttribute('data-id') || idx, label, selected);
 
-      if (targetServer && label.toLowerCase().includes(targetServer.toLowerCase()) && !window.__vrClickedTarget) {
+      if (targetServer && !window.__vrClickedTarget && label.toLowerCase().includes(targetServer.toLowerCase())) {
         window.__vrClickedTarget = true;
         window.__vrClickTime = Date.now();
-        try { el.click(); } catch (_) {}
+        dispatchRealClick(el);
       }
     });
+
+    // 3. Fallback search across all buttons if custom class wasn't matched
+    if (targetServer && !window.__vrClickedTarget) {
+      const matchBtn = allButtons.find(b => {
+        const t = (b.textContent || '').trim().toLowerCase();
+        return t === targetServer.toLowerCase() || t.includes(targetServer.toLowerCase());
+      });
+      if (matchBtn) {
+        window.__vrClickedTarget = true;
+        window.__vrClickTime = Date.now();
+        dispatchRealClick(matchBtn);
+      }
+    }
   }
 
   function hookNetwork(targetServer) {
     if (window.__vrNetHooked) return;
     window.__vrNetHooked = true;
 
+    // Hook Fetch
     if (window.fetch) {
       const origFetch = window.fetch;
       window.fetch = async function (...args) {
         const res = await origFetch.apply(this, args);
         try {
           const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
-          if (reqUrl.includes('/api/')) {
-            res.clone().json().then(data => {
-              if (!data || typeof data !== 'object') return;
-              const srv = targetServer || data.server || data.provider || data.name || '';
-              const list = Array.isArray(data) ? data : (data.sources || data.servers || data.providers || data.streams || []);
-              if (Array.isArray(list)) {
-                list.forEach((item, i) => {
-                  if (!item || typeof item !== 'object') return;
-                  const sName = item.name || item.label || item.server || item.provider || item.title;
-                  const sUrl = item.url || item.file || item.src || item.streamUrl;
-                  if (sName) pushServer(item.id || i, sName, Boolean(item.selected || item.active));
-                  if (sUrl && (!targetServer || (sName && sName.toLowerCase().includes(targetServer.toLowerCase())))) {
-                    pushMedia(sUrl, 'stream', sName || srv);
-                  }
-                });
+          if (reqUrl.includes('/api/') || reqUrl.includes('source') || reqUrl.includes('embed')) {
+            res.clone().text().then(txt => {
+              const activeLabel = targetServer || '';
+              if (!targetServer || window.__vrClickedTarget) {
+                extractUrlsFromText(txt, activeLabel);
               }
-              const directStream = data.url || data.streamUrl || data.file;
-              if (directStream && typeof directStream === 'string' && directStream.includes('.m3u8')) {
-                if (!targetServer || window.__vrClickedTarget) {
-                  pushMedia(directStream, 'stream', srv);
+              try {
+                const data = JSON.parse(txt);
+                const list = Array.isArray(data) ? data : (data.sources || data.servers || data.providers || data.streams || []);
+                if (Array.isArray(list)) {
+                  list.forEach((item, i) => {
+                    if (!item || typeof item !== 'object') return;
+                    const sName = item.name || item.label || item.server || item.provider || item.title;
+                    const sUrl = item.url || item.file || item.src || item.streamUrl;
+                    if (sName) pushServer(item.id || i, sName, Boolean(item.selected || item.active));
+                    if (sUrl && (!targetServer || (sName && sName.toLowerCase().includes(targetServer.toLowerCase())))) {
+                      pushMedia(sUrl, 'stream', sName || activeLabel);
+                    }
+                  });
                 }
-              }
-              const subs = data.subtitles || data.tracks || [];
-              if (Array.isArray(subs)) {
-                subs.forEach(sub => {
-                  const subUrl = sub && (sub.url || sub.file || sub.src);
-                  if (subUrl) pushMedia(subUrl, 'sub', (srv ? srv + '|' : '') + (sub.label || sub.lang || ''));
-                });
-              }
+              } catch (_) {}
             }).catch(() => {});
           }
         } catch (_) {}
         return res;
       };
     }
+
+    // Hook XMLHttpRequest (XHR)
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.__reqUrl = url || '';
+      return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function () {
+      this.addEventListener('load', function () {
+        try {
+          if (typeof this.responseText === 'string' && (!targetServer || window.__vrClickedTarget)) {
+            extractUrlsFromText(this.responseText, targetServer || '');
+          }
+        } catch (_) {}
+      });
+      return origSend.apply(this, arguments);
+    };
   }
 
   window.__SiteResolver = {
@@ -155,8 +214,14 @@
       scanEmbedMeta(targetServer);
       scanDomServers(targetServer);
 
-      // If switching servers, wait at least 1200ms after clicking so we don't grab the old BigBang <video> src
-      if (targetServer && (!window.__vrClickedTarget || (Date.now() - (window.__vrClickTime || 0)) < 1200)) {
+      // Click play button if player is paused after switching server
+      if (targetServer && window.__vrClickedTarget) {
+        document.querySelectorAll('button[aria-label*="play" i], .vjs-big-play-button, [class*="play" i] button').forEach(b => {
+          try { b.click(); } catch (_) {}
+        });
+      }
+
+      if (targetServer && (!window.__vrClickedTarget || (Date.now() - (window.__vrClickTime || 0)) < 1000)) {
         return;
       }
 
