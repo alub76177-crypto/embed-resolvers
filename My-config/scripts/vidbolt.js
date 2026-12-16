@@ -19,132 +19,124 @@
   function pushServer(id, name, isSelected) {
     const clean = (name || '').trim().replace(/\s+/g, ' ');
     if (!clean || clean.length < 2 || clean.length > 40) return;
-    if (/^(play|pause|settings|quality|subtitles|cc|audio|auto|1080p|720p|480p|360p|close|cancel|server|servers)$/i.test(clean)) return;
+    if (/^(play|pause|settings|quality|subtitles|cc|audio|auto|1080p|720p|480p|360p|close|cancel|server|servers|source|sources)$/i.test(clean)) return;
     const k = clean.toLowerCase();
     if (seenServers.has(k)) return;
     seenServers.add(k);
     try { AndroidBridge.onServer(String(id || clean), clean, Boolean(isSelected)); } catch (_) {}
   }
 
-  function parsePayloadForServersAndMedia(payload, targetServer) {
-    if (!payload) return;
-    let obj = payload;
-    if (typeof payload === 'string') {
-      if (payload.includes('.m3u8') || payload.includes('.mp4')) {
-        const m = payload.replace(/\\\//g, '/').match(/https?:\/\/[^\s"'\\<>]+\.(?:m3u8|mp4|mpd)(?:\?[^\s"'\\<>]*)?/gi);
-        if (m) m.forEach(u => pushMedia(u, 'stream', targetServer || ''));
-      }
-      try { obj = JSON.parse(payload); } catch (_) { return; }
-    }
-    if (!obj || typeof obj !== 'object') return;
-
-    // Extract server arrays from postMessage or API JSON
-    const candidates = [
-      obj.servers, obj.providers, obj.sources, obj.list,
-      obj.data && obj.data.servers, obj.data && obj.data.providers, obj.data && obj.data.sources
-    ];
-    candidates.forEach(arr => {
-      if (!Array.isArray(arr)) return;
-      arr.forEach((item, idx) => {
-        if (typeof item === 'string') {
-          pushServer(idx, item, false);
-        } else if (item && typeof item === 'object') {
-          const sId = item.id || item.serverId || item.key || item.slug || idx;
-          const sName = item.name || item.label || item.title || item.server || item.provider;
-          const isSel = Boolean(item.active || item.selected || item.current);
-          if (sName) pushServer(sId, sName, isSel);
-          const sUrl = item.url || item.file || item.src || item.streamUrl;
-          if (sUrl && (!targetServer || (sName && sName.toLowerCase().includes(targetServer.toLowerCase())))) {
-            pushMedia(sUrl, 'stream', sName || targetServer || '');
-          }
-        }
+  function dispatchRealClick(el, win) {
+    if (!el) return;
+    const view = win || window;
+    try {
+      const rect = el.getBoundingClientRect();
+      const x = rect.left + (rect.width / 2 || 8);
+      const y = rect.top + (rect.height / 2 || 8);
+      ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(evtType => {
+        el.dispatchEvent(new view.MouseEvent(evtType, {
+          bubbles: true,
+          cancelable: true,
+          view: view,
+          clientX: x,
+          clientY: y
+        }));
       });
-    });
-
-    // Direct stream / subtitle fields
-    const streamUrl = obj.streamUrl || obj.url || obj.file || obj.src || (obj.data && obj.data.url);
-    if (typeof streamUrl === 'string' && /\.(m3u8|mp4|mpd)/i.test(streamUrl)) {
-      pushMedia(streamUrl, 'stream', obj.server || obj.provider || targetServer || '');
-    }
-
-    const subs = obj.subtitles || obj.tracks || (obj.data && obj.data.subtitles);
-    if (Array.isArray(subs)) {
-      subs.forEach(s => {
-        const u = s && (s.url || s.file || s.src);
-        if (u) pushMedia(u, 'sub', (targetServer ? targetServer + '|' : '') + (s.label || s.lang || 'Subtitle'));
-      });
-    }
+      if (typeof el.click === 'function') el.click();
+    } catch (_) {}
   }
 
-  function setupMessageBridge() {
-    if (window.__vbMsgHooked) return;
-    window.__vbMsgHooked = true;
+  function hookFrameNetwork(win, targetServer) {
+    if (!win || win.__vbNetHooked) return;
+    win.__vbNetHooked = true;
 
-    window.addEventListener('message', function (ev) {
-      parsePayloadForServersAndMedia(ev.data, window.__vbTargetServer || '');
-    });
-  }
-
-  function queryPlayerIframe(targetServer) {
-    const ifr = document.querySelector('iframe');
-    if (!ifr || !ifr.contentWindow) return;
-
-    // Ask VidBolt iframe for its server list via standard player postMessage events
-    if (!window.__vbAskedServers) {
-      window.__vbAskedServers = true;
-      const probes = [
-        { type: 'getServers' },
-        { type: 'get-servers' },
-        { type: 'mobile-panel', open: true },
-        { event: 'getServers' },
-        { action: 'getServers' }
-      ];
-      probes.forEach(msg => {
-        try { ifr.contentWindow.postMessage(msg, '*'); } catch (_) {}
-      });
-    }
-
-    // If switching server, notify iframe via postMessage
-    if (targetServer && !window.__vbSentSwitch) {
-      window.__vbSentSwitch = true;
-      const switchMsgs = [
-        { type: 'selectServer', server: targetServer, name: targetServer },
-        { type: 'switch-server', server: targetServer, name: targetServer },
-        { type: 'changeServer', server: targetServer, name: targetServer },
-        { action: 'selectServer', server: targetServer }
-      ];
-      switchMsgs.forEach(msg => {
-        try { ifr.contentWindow.postMessage(msg, '*'); } catch (_) {}
-      });
-    }
-  }
-
-  function hookNetwork(targetServer) {
-    if (window.__vbNetHooked) return;
-    window.__vbNetHooked = true;
-
-    if (window.fetch) {
-      const origFetch = window.fetch;
-      window.fetch = async function (...args) {
+    if (win.fetch) {
+      const origFetch = win.fetch;
+      win.fetch = async function (...args) {
         const res = await origFetch.apply(this, args);
         try {
-          res.clone().text().then(txt => parsePayloadForServersAndMedia(txt, targetServer || '')).catch(() => {});
+          res.clone().text().then(txt => {
+            const clean = txt.replace(/\\\//g, '/');
+            const m = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:m3u8|mp4|mpd)(?:\?[^\s"'\\<>]*)?/gi);
+            if (m) m.forEach(u => pushMedia(u, 'stream', targetServer || ''));
+            const subs = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:vtt|srt)(?:\?[^\s"'\\<>]*)?/gi);
+            if (subs) subs.forEach(u => pushMedia(u, 'sub', (targetServer ? targetServer + '|' : '') + 'Subtitle'));
+          }).catch(() => {});
         } catch (_) {}
         return res;
       };
     }
 
-    const origSend = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.send = function () {
-      this.addEventListener('load', function () {
-        try {
-          if (typeof this.responseText === 'string') {
-            parsePayloadForServersAndMedia(this.responseText, targetServer || '');
-          }
-        } catch (_) {}
+    if (win.XMLHttpRequest) {
+      const origSend = win.XMLHttpRequest.prototype.send;
+      win.XMLHttpRequest.prototype.send = function () {
+        this.addEventListener('load', function () {
+          try {
+            if (typeof this.responseText === 'string') {
+              const clean = this.responseText.replace(/\\\//g, '/');
+              const m = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:m3u8|mp4|mpd)(?:\?[^\s"'\\<>]*)?/gi);
+              if (m) m.forEach(u => pushMedia(u, 'stream', targetServer || ''));
+            }
+          } catch (_) {}
+        });
+        return origSend.apply(this, arguments);
+      };
+    }
+  }
+
+  function scanDocument(doc, win, targetServer) {
+    if (!doc) return;
+    hookFrameNetwork(win, targetServer);
+
+    // 1. Open server/source drawer inside VidBolt player
+    const allButtons = Array.from(doc.querySelectorAll('button, [role="button"]'));
+    if (!win.__vbMenuOpened) {
+      const opener = allButtons.find(b => {
+        const t = (b.textContent || b.getAttribute('aria-label') || b.getAttribute('title') || '').toLowerCase();
+        return t.includes('server') || t.includes('source') || t.includes('provider') || t.includes('cloud');
       });
-      return origSend.apply(this, arguments);
-    };
+      if (opener) {
+        win.__vbMenuOpened = true;
+        dispatchRealClick(opener, win);
+      }
+    }
+
+    // 2. Read all server items from VidBolt UI
+    const items = doc.querySelectorAll(
+      '[data-server], [data-provider], [data-source], [role="menuitem"], [role="option"], [class*="server" i] button, [class*="server" i] [role="button"], [class*="source" i] button, [class*="sheet" i] button'
+    );
+    items.forEach((el, idx) => {
+      const label = (el.getAttribute('data-server') || el.getAttribute('data-provider') || el.textContent || '').trim();
+      const selected = el.getAttribute('aria-selected') === 'true' ||
+        el.getAttribute('aria-checked') === 'true' ||
+        /active|selected|current/i.test(el.className || '');
+      pushServer(el.getAttribute('data-id') || idx, label, selected);
+
+      if (targetServer && !win.__vbClickedTarget && label.toLowerCase().includes(targetServer.toLowerCase())) {
+        win.__vbClickedTarget = true;
+        dispatchRealClick(el, win);
+      }
+    });
+
+    // 3. Fallback search across all buttons if targetServer wasn't in class-matched list
+    if (targetServer && !win.__vbClickedTarget) {
+      const matchBtn = allButtons.find(b => {
+        const t = (b.textContent || '').trim().toLowerCase();
+        return t === targetServer.toLowerCase() || t.includes(targetServer.toLowerCase());
+      });
+      if (matchBtn) {
+        win.__vbClickedTarget = true;
+        dispatchRealClick(matchBtn, win);
+      }
+    }
+
+    // 4. Media tags
+    doc.querySelectorAll('video, source').forEach(v => {
+      if (v.src) pushMedia(v.src, 'stream', targetServer || '');
+    });
+    doc.querySelectorAll('track').forEach(t => {
+      if (t.src) pushMedia(t.src, 'sub', (targetServer ? targetServer + '|' : '') + (t.label || 'Subtitle'));
+    });
   }
 
   window.__SiteResolver = {
@@ -159,23 +151,17 @@
       }
     },
     tick(targetServer) {
-      window.__vbTargetServer = targetServer || '';
-      setupMessageBridge();
-      hookNetwork(targetServer);
-      queryPlayerIframe(targetServer);
+      // Scan top document
+      scanDocument(document, window, targetServer);
 
-      // Direct DOM scan (works if script also runs inside same-origin frame)
-      document.querySelectorAll('[data-server], [data-provider], [class*="server" i] button').forEach((el, idx) => {
-        const label = (el.getAttribute('data-server') || el.textContent || '').trim();
-        pushServer(el.getAttribute('data-id') || idx, label, el.classList.contains('active'));
-        if (targetServer && label.toLowerCase().includes(targetServer.toLowerCase())) {
-          try { el.click(); } catch (_) {}
-        }
-      });
-
-      document.querySelectorAll('video, source').forEach(v => {
-        if (v.src) pushMedia(v.src, 'stream', targetServer || '');
-      });
+      // Dive directly into #vidbolt-player iframe (now same-origin!)
+      const ifr = document.getElementById('vidbolt-player') || document.querySelector('iframe');
+      if (ifr) {
+        try {
+          const iDoc = ifr.contentDocument || (ifr.contentWindow && ifr.contentWindow.document);
+          if (iDoc) scanDocument(iDoc, ifr.contentWindow, targetServer);
+        } catch (_) {}
+      }
     }
   };
 })();
