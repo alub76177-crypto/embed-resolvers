@@ -4,7 +4,6 @@
 
   const seenStreams = new Set();
   const seenServers = new Set();
-  const visitedIframes = new Set();
 
   function pushMedia(url, type, label) {
     if (!url || typeof url !== 'string') return;
@@ -30,12 +29,12 @@
     try { AndroidBridge.onServer(String(id || clean), clean, Boolean(isSelected)); } catch (_) {}
   }
 
-  function dispatchRealClick(el) {
+  function dispatchMobileTap(el) {
     if (!el) return;
     try {
       const rect = el.getBoundingClientRect();
-      const x = rect.left + (rect.width / 2 || 10);
-      const y = rect.top + (rect.height / 2 || 10);
+      const x = rect.left + (rect.width / 2 || (window.innerWidth / 2));
+      const y = rect.top + (rect.height / 2 || (window.innerHeight / 2));
       ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(evtType => {
         el.dispatchEvent(new MouseEvent(evtType, {
           bubbles: true,
@@ -49,18 +48,12 @@
     } catch (_) {}
   }
 
-  function tryDecodeBase64Urls(text, label) {
-    if (!text) return;
-    const b64Matches = text.match(/aHR0c[A-Za-z0-9+/=]{16,}/g);
-    if (!b64Matches) return;
-    b64Matches.forEach(b64 => {
-      try {
-        const decoded = atob(b64);
-        if (decoded.startsWith('http')) {
-          extractFromText(decoded, label);
-        }
-      } catch (_) {}
-    });
+  function normalizeUrl(raw) {
+    if (!raw) return '';
+    const s = raw.trim();
+    if (s.startsWith('//')) return location.protocol + s;
+    if (s.startsWith('/')) return location.origin + s;
+    return s;
   }
 
   function extractFromText(rawText, label) {
@@ -81,22 +74,52 @@
       subs.forEach(u => pushMedia(u, 'sub', (label ? label + '|' : '') + 'Subtitle'));
     }
 
-    tryDecodeBase64Urls(clean, label);
+    const b64Matches = clean.match(/aHR0c[A-Za-z0-9+/=]{16,}/g);
+    if (b64Matches) {
+      b64Matches.forEach(b64 => {
+        try {
+          const dec = atob(b64);
+          if (dec.startsWith('http')) extractFromText(dec, label);
+        } catch (_) {}
+      });
+    }
   }
 
-  function scanServersAndIframes(targetServer) {
-    // 1. Open server list dropdown if closed
+  function hopNextIframe(targetServer) {
+    // Look for player_iframe or rcp/prorcp iframe
+    const iframes = Array.from(document.querySelectorAll('iframe'));
+    for (const ifr of iframes) {
+      const rawSrc = ifr.getAttribute('src') || ifr.getAttribute('data-src') || '';
+      if (!rawSrc || rawSrc === 'about:blank') continue;
+      const absUrl = normalizeUrl(rawSrc);
+      if (!absUrl.startsWith('http')) continue;
+      if (/google|doubleclick|adsco|recaptcha|googletagmanager|yandex|histats/i.test(absUrl)) continue;
+
+      try {
+        if (typeof AndroidBridge.onIframe === 'function') AndroidBridge.onIframe(absUrl);
+      } catch (_) {}
+
+      // Follow rcp / prorcp / cloudnestra / player iframe
+      if (!window.__vsHopped && (!targetServer || window.__vsClickedTarget)) {
+        window.__vsHopped = true;
+        window.location.assign(absUrl);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function scanServers(targetServer) {
     if (!window.__vsMenuOpened) {
       const opener = document.querySelector(
         '#servers, .servers-btn, [class*="server" i] button, button[title*="server" i], button[aria-label*="server" i]'
       );
       if (opener) {
         window.__vsMenuOpened = true;
-        dispatchRealClick(opener);
+        dispatchMobileTap(opener);
       }
     }
 
-    // 2. Collect server items (.server[data-hash], .server[data-id], etc.)
     const items = document.querySelectorAll(
       '.server[data-hash], .server[data-id], [data-hash], [data-server], [class*="server-item" i], [class*="servers" i] li, [class*="servers" i] button'
     );
@@ -108,32 +131,9 @@
 
       if (targetServer && !window.__vsClickedTarget && label.toLowerCase().includes(targetServer.toLowerCase())) {
         window.__vsClickedTarget = true;
-        window.__vsClickTime = Date.now();
-        dispatchRealClick(el);
+        dispatchMobileTap(el);
       }
     });
-
-    // 3. Detect & hop into nested player iframes (vidsrc -> cloudnestra/rcp -> prorcp)
-    const iframes = Array.from(document.querySelectorAll('iframe'));
-    for (const ifr of iframes) {
-      const rawSrc = ifr.getAttribute('src') || ifr.getAttribute('data-src') || '';
-      if (!rawSrc || rawSrc === 'about:blank') continue;
-      const absUrl = rawSrc.startsWith('//') ? (location.protocol + rawSrc) :
-        (rawSrc.startsWith('/') ? (location.origin + rawSrc) : rawSrc);
-
-      if (absUrl.startsWith('http') && !/google|doubleclick|adsco|recaptcha|googletagmanager/i.test(absUrl)) {
-        try {
-          if (typeof AndroidBridge.onIframe === 'function') AndroidBridge.onIframe(absUrl);
-        } catch (_) {}
-
-        if (!visitedIframes.has(absUrl) && (!targetServer || window.__vsClickedTarget)) {
-          visitedIframes.add(absUrl);
-          // location.assign preserves Referer header so cloudnestra/rcp accepts the request
-          window.location.assign(absUrl);
-          return;
-        }
-      }
-    }
   }
 
   function hookNetwork(targetServer) {
@@ -145,9 +145,7 @@
       window.fetch = async function (...args) {
         const res = await origFetch.apply(this, args);
         try {
-          res.clone().text().then(txt => {
-            extractFromText(txt, targetServer || '');
-          }).catch(() => {});
+          res.clone().text().then(txt => extractFromText(txt, targetServer || '')).catch(() => {});
         } catch (_) {}
         return res;
       };
@@ -157,9 +155,7 @@
     XMLHttpRequest.prototype.send = function () {
       this.addEventListener('load', function () {
         try {
-          if (typeof this.responseText === 'string') {
-            extractFromText(this.responseText, targetServer || '');
-          }
+          if (typeof this.responseText === 'string') extractFromText(this.responseText, targetServer || '');
         } catch (_) {}
       });
       return origSend.apply(this, arguments);
@@ -170,28 +166,26 @@
     prepareUrl: (rawUrl) => rawUrl,
     tick(targetServer) {
       hookNetwork(targetServer);
-      scanServersAndIframes(targetServer);
+      scanServers(targetServer);
 
-      // Scan inline scripts & data attributes once per page/frame load
-      if (!window.__vsScriptsScanned) {
-        window.__vsScriptsScanned = true;
-        document.querySelectorAll('script:not([src])').forEach(s => {
-          extractFromText(s.textContent || '', targetServer || '');
-        });
-        document.querySelectorAll('[data-src], [data-url], [data-file]').forEach(el => {
-          extractFromText(
-            (el.getAttribute('data-src') || '') + ' ' +
-            (el.getAttribute('data-url') || '') + ' ' +
-            (el.getAttribute('data-file') || ''),
-            targetServer || ''
-          );
-        });
+      // Click play buttons (#pl_but is VidSrc/Cloudnestra play overlay)
+      const playSelectors = '#pl_but, #pl_but_background, #play, .play-button, .vjs-big-play-button, [aria-label*="play" i]';
+      document.querySelectorAll(playSelectors).forEach(b => dispatchMobileTap(b));
+
+      // Also tap center of screen once on rcp/prorcp pages where play overlay has no id
+      if (!window.__vsCenterTapped && (location.href.includes('/rcp') || location.href.includes('/prorcp'))) {
+        window.__vsCenterTapped = true;
+        const centerEl = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
+        if (centerEl) dispatchMobileTap(centerEl);
       }
 
-      // Click play buttons (#pl_but is VidSrc/Cloudnestra's main play trigger)
-      document.querySelectorAll('#pl_but, #pl_but_background, #play, .play-button, .vjs-big-play-button, [aria-label*="play" i]').forEach(b => {
-        dispatchRealClick(b);
-      });
+      // Check for nested iframe (vidsrc -> rcp -> prorcp)
+      if (hopNextIframe(targetServer)) return;
+
+      if (!window.__vsScriptsScanned) {
+        window.__vsScriptsScanned = true;
+        document.querySelectorAll('script:not([src])').forEach(s => extractFromText(s.textContent || '', targetServer || ''));
+      }
 
       document.querySelectorAll('video, source').forEach(v => {
         if (v.src) pushMedia(v.src, 'stream', targetServer || '');
