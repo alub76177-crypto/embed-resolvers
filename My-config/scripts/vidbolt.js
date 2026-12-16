@@ -7,17 +7,19 @@
   let initialStreamUrl = '';
   let probedBtnIndex = 0;
 
-  const SUBTITLE_LANG_REGEX = /^(english|hindi|spanish|español|french|français|german|deutsch|arabic|العربية|portuguese|português|russian|русский|japanese|日本語|korean|한국어|chinese|中文|italian|italiano|turkish|türkçe|indonesian|vietnamese|thai|polish|dutch|swedish|norwegian|danish|finnish|greek|hebrew|czech|hungarian|romanian|ukrainian|malay|tamil|telugu|bengali|marathi|urdu|cc|sdh|forced|subtitles?|captions?)$/i;
+  const KNOWN_SERVERS = ['orion', 'celero', 'nova', 'comet', 'callisto', 'quantum', 'vega', 'dracula', 'stray', 'titan', 'atlas', 'apollo', 'zeus', 'phoenix'];
+
+  const LANG_WORDS = /\b(english|hindi|spanish|español|french|français|german|deutsch|arabic|portuguese|português|russian|japanese|korean|chinese|mandarin|cantonese|italian|italiano|turkish|indonesian|vietnamese|thai|polish|dutch|swedish|norwegian|danish|finnish|greek|hebrew|czech|hungarian|romanian|ukrainian|malay|tamil|telugu|bengali|marathi|urdu|punjabi|gujarati|original|dub|dubbed|sub|subtitles?|captions?|audio|track|stereo|surround|5\.1|aac|cc|sdh|forced)\b/i;
 
   function isNoiseLabel(text) {
     const t = (text || '').trim();
-    if (!t || t.length < 2 || t.length > 28) return true;
+    if (!t || t.length < 2 || t.length > 26) return true;
     if (/^\d+(\.\d+)?x$/i.test(t)) return true;
-    if (/^(normal|fit|fill|stretch|zoom|off|on|auto|none|default|play|pause|settings|quality|subtitles|captions|cc|audio|1080p|720p|480p|360p|240p|4k|hd|sd|close|cancel|server|servers|source|sources|back|next|prev|previous|episodes|seasons|speed|aspect|ratio)$/i.test(t)) return true;
+    if (/^(normal|fit|fill|stretch|zoom|off|on|auto|none|default|play|pause|settings|quality|close|cancel|server|servers|source|sources|back|next|prev|previous|episodes|seasons|speed|aspect|ratio|1080p|720p|480p|360p|240p|4k|hd|sd)$/i.test(t)) return true;
     if (/^(season|episode|ep|s|e)\s*\d+$/i.test(t)) return true;
     if (/^\d{1,4}$/.test(t)) return true;
-    if (SUBTITLE_LANG_REGEX.test(t)) return true;
-    if (/\b(cc|sdh|forced|dub|sub)\b/i.test(t) && t.split(/\s+/).length <= 3) return true;
+    if (LANG_WORDS.test(t)) return true;
+    if (/[()\[\]]/.test(t)) return true;
     return false;
   }
 
@@ -147,7 +149,6 @@
 
     const buttons = Array.from(doc.querySelectorAll('button, [role="button"]'));
 
-    // 1. Check if server items are already visible in DOM
     const sheetItems = Array.from(doc.querySelectorAll(
       '[data-server], [data-provider], [data-source], [role="menuitem"], [role="option"], [class*="server" i] button, [class*="server" i] [role="button"], [class*="source" i] button, [class*="sheet" i] button, [class*="drawer" i] button'
     ));
@@ -157,8 +158,14 @@
       return !isNoiseLabel(lbl);
     });
 
-    // If no server items visible yet, probe top-bar icon buttons ONE BY ONE per tick until server sheet opens
-    if (validServerItems.length === 0 && buttons.length > 0 && !win.__vbClickedTarget) {
+    // Check if the currently open sheet actually contains server names (not audio/subtitle tracks)
+    const hasServerSheetOpen = validServerItems.some(el => {
+      const lbl = (el.getAttribute('data-server') || el.textContent || '').trim().toLowerCase();
+      return el.hasAttribute('data-server') || KNOWN_SERVERS.some(k => lbl.includes(k));
+    });
+
+    // Probe top-bar icon buttons one by one until the actual Server sheet opens
+    if (!hasServerSheetOpen && buttons.length > 0 && !win.__vbClickedTarget) {
       const namedOpener = buttons.find(btn => {
         const txt = (btn.textContent || btn.getAttribute('aria-label') || btn.getAttribute('title') || '').toLowerCase();
         return txt.includes('server') || txt.includes('source') || txt.includes('provider') || txt.includes('orion');
@@ -179,22 +186,24 @@
       }
     }
 
-    // 2. Register all clean server items & click targetServer if switching
-    validServerItems.forEach((el, idx) => {
-      const label = (el.getAttribute('data-server') || el.getAttribute('data-provider') || el.textContent || '').trim();
-      const selected = el.getAttribute('aria-selected') === 'true' ||
-        el.getAttribute('aria-checked') === 'true' ||
-        /active|selected|current|bg-primary|border-primary/i.test(el.className || '');
-      pushServer(el.getAttribute('data-id') || idx, label, selected);
+    // Register clean servers & click targetServer
+    if (hasServerSheetOpen) {
+      validServerItems.forEach((el, idx) => {
+        const label = (el.getAttribute('data-server') || el.getAttribute('data-provider') || el.textContent || '').trim();
+        const selected = el.getAttribute('aria-selected') === 'true' ||
+          el.getAttribute('aria-checked') === 'true' ||
+          /active|selected|current|bg-primary|border-primary/i.test(el.className || '');
+        pushServer(el.getAttribute('data-id') || idx, label, selected);
 
-      if (targetServer && !win.__vbClickedTarget && label.toLowerCase().includes(targetServer.toLowerCase())) {
-        win.__vbClickedTarget = true;
-        win.__vbClickTime = Date.now();
-        dispatchRealClick(el, win);
-      }
-    });
+        if (targetServer && !win.__vbClickedTarget && label.toLowerCase().includes(targetServer.toLowerCase())) {
+          win.__vbClickedTarget = true;
+          win.__vbClickTime = Date.now();
+          dispatchRealClick(el, win);
+        }
+      });
+    }
 
-    // 3. Fallback search across all buttons if targetServer wasn't matched in sheetItems
+    // Direct match fallback across all visible buttons
     if (targetServer && !win.__vbClickedTarget) {
       const matchBtn = buttons.find(b => {
         const t = (b.textContent || '').trim().toLowerCase();
@@ -207,7 +216,7 @@
       }
     }
 
-    // 4. Media elements (only capture after targetServer click + 1200ms settle window)
+    // Wait 1200ms after clicking targetServer before reading <video>
     if (targetServer && (!win.__vbClickedTarget || (Date.now() - (win.__vbClickTime || 0)) < 1200)) {
       return;
     }
