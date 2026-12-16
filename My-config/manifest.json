@@ -19,14 +19,26 @@
       "priority": 2,
       "enabled": true,
       "useIframeWrapper": false
+    },
+
+         {
+      "id": "vidsrc",
+      "name": "VidSrc",
+      "script": "vidsrc.js",
+      "version": 1,
+      "domains": ["vidsrc.sh", "vidsrc.in", "vidsrc.pm", "vidsrc.xyz", "vidsrc.net"],
+      "priority": 3,
+      "enabled": true,
+      "useIframeWrapper": false
     }, 
+ 
 
     {
       "id": "screenscape",
       "name": "Screenscape",
       "script": "screenscape.js",
       "domains": ["screenscape.fun", "screenscape.me"],
-      "priority": 3,
+      "priority": 4,
       "enabled": true,
       "useIframeWrapper": false
     },
@@ -35,7 +47,7 @@
       "name": "2Embed",
       "script": "embed2.js",
       "domains": ["2embed.stream", "2embed.cc", "nontongo.win"],
-      "priority": 4,
+      "priority": 5,
       "enabled": true,
       "useIframeWrapper": false
     },
