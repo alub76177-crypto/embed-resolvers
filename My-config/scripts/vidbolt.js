@@ -19,7 +19,7 @@
   function pushServer(id, name, isSelected) {
     const clean = (name || '').trim().replace(/\s+/g, ' ');
     if (!clean || clean.length < 2 || clean.length > 40) return;
-    if (/^(play|pause|settings|quality|subtitles|cc|audio|auto|1080p|720p|480p|360p|close|cancel|server|servers|source|sources)$/i.test(clean)) return;
+    if (/^(play|pause|settings|quality|subtitles|cc|audio|auto|1080p|720p|480p|360p|close|cancel|server|servers|source|sources|back|next|episodes)$/i.test(clean)) return;
     const k = clean.toLowerCase();
     if (seenServers.has(k)) return;
     seenServers.add(k);
@@ -31,8 +31,8 @@
     const view = win || window;
     try {
       const rect = el.getBoundingClientRect();
-      const x = rect.left + (rect.width / 2 || 8);
-      const y = rect.top + (rect.height / 2 || 8);
+      const x = rect.left + (rect.width / 2 || 10);
+      const y = rect.top + (rect.height / 2 || 10);
       ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(evtType => {
         el.dispatchEvent(new view.MouseEvent(evtType, {
           bubbles: true,
@@ -46,6 +46,43 @@
     } catch (_) {}
   }
 
+  function parseAnyJson(raw, targetServer) {
+    if (!raw || typeof raw !== 'string') return;
+    const clean = raw.replace(/\\\//g, '/');
+
+    const m3u8s = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:m3u8|mp4|mpd)(?:\?[^\s"'\\<>]*)?/gi);
+    if (m3u8s) m3u8s.forEach(u => pushMedia(u, 'stream', targetServer || ''));
+
+    const subs = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:vtt|srt)(?:\?[^\s"'\\<>]*)?/gi);
+    if (subs) subs.forEach(u => pushMedia(u, 'sub', (targetServer ? targetServer + '|' : '') + 'Subtitle'));
+
+    try {
+      const obj = JSON.parse(clean);
+      const walk = (node) => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+          node.forEach((item, idx) => {
+            if (item && typeof item === 'object') {
+              const sName = item.name || item.label || item.title || item.server || item.provider || item.source;
+              const sId = item.id || item.serverId || item.key || item.slug || idx;
+              const sUrl = item.url || item.file || item.src || item.streamUrl || item.link;
+              if (sName && typeof sName === 'string' && sName.length < 35) {
+                pushServer(sId, sName, Boolean(item.active || item.selected));
+              }
+              if (sUrl && typeof sUrl === 'string' && /\.(m3u8|mp4|mpd)/i.test(sUrl)) {
+                pushMedia(sUrl, 'stream', sName || targetServer || '');
+              }
+            }
+            walk(item);
+          });
+        } else {
+          Object.values(node).forEach(walk);
+        }
+      };
+      walk(obj);
+    } catch (_) {}
+  }
+
   function hookFrameNetwork(win, targetServer) {
     if (!win || win.__vbNetHooked) return;
     win.__vbNetHooked = true;
@@ -55,13 +92,7 @@
       win.fetch = async function (...args) {
         const res = await origFetch.apply(this, args);
         try {
-          res.clone().text().then(txt => {
-            const clean = txt.replace(/\\\//g, '/');
-            const m = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:m3u8|mp4|mpd)(?:\?[^\s"'\\<>]*)?/gi);
-            if (m) m.forEach(u => pushMedia(u, 'stream', targetServer || ''));
-            const subs = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:vtt|srt)(?:\?[^\s"'\\<>]*)?/gi);
-            if (subs) subs.forEach(u => pushMedia(u, 'sub', (targetServer ? targetServer + '|' : '') + 'Subtitle'));
-          }).catch(() => {});
+          res.clone().text().then(txt => parseAnyJson(txt, targetServer || '')).catch(() => {});
         } catch (_) {}
         return res;
       };
@@ -73,9 +104,7 @@
         this.addEventListener('load', function () {
           try {
             if (typeof this.responseText === 'string') {
-              const clean = this.responseText.replace(/\\\//g, '/');
-              const m = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:m3u8|mp4|mpd)(?:\?[^\s"'\\<>]*)?/gi);
-              if (m) m.forEach(u => pushMedia(u, 'stream', targetServer || ''));
+              parseAnyJson(this.responseText, targetServer || '');
             }
           } catch (_) {}
         });
@@ -85,31 +114,31 @@
   }
 
   function scanDocument(doc, win, targetServer) {
-    if (!doc) return;
+    if (!doc || !doc.body) return;
     hookFrameNetwork(win, targetServer);
 
-    // 1. Open server/source drawer inside VidBolt player
-    const allButtons = Array.from(doc.querySelectorAll('button, [role="button"]'));
-    if (!win.__vbMenuOpened) {
-      const opener = allButtons.find(b => {
-        const t = (b.textContent || b.getAttribute('aria-label') || b.getAttribute('title') || '').toLowerCase();
-        return t.includes('server') || t.includes('source') || t.includes('provider') || t.includes('cloud');
+    // 1. Click all header/control buttons (VidBolt server switcher is often an SVG icon button without text)
+    const buttons = Array.from(doc.querySelectorAll('button, [role="button"]'));
+    if (!win.__vbIconSweepDone && buttons.length > 0) {
+      win.__vbIconSweepDone = true;
+      buttons.forEach(btn => {
+        const txt = (btn.textContent || btn.getAttribute('aria-label') || btn.getAttribute('title') || '').toLowerCase();
+        // Avoid clicking mute/fullscreen/settings if labeled, click server/cloud/list or unlabeled icon buttons
+        if (!/mute|volume|fullscreen|pip|caption|subtitle|quality|speed|forward|rewind|pause/i.test(txt)) {
+          dispatchRealClick(btn, win);
+        }
       });
-      if (opener) {
-        win.__vbMenuOpened = true;
-        dispatchRealClick(opener, win);
-      }
     }
 
-    // 2. Read all server items from VidBolt UI
-    const items = doc.querySelectorAll(
-      '[data-server], [data-provider], [data-source], [role="menuitem"], [role="option"], [class*="server" i] button, [class*="server" i] [role="button"], [class*="source" i] button, [class*="sheet" i] button'
+    // 2. Collect all server list items once drawer/sheet opens
+    const candidates = doc.querySelectorAll(
+      '[data-server], [data-provider], [data-source], [role="menuitem"], [role="option"], [class*="server" i] button, [class*="server" i] [role="button"], [class*="source" i] button, [class*="sheet" i] button, [class*="drawer" i] button, [class*="modal" i] button, ul li button, ul li[role="button"]'
     );
-    items.forEach((el, idx) => {
+    candidates.forEach((el, idx) => {
       const label = (el.getAttribute('data-server') || el.getAttribute('data-provider') || el.textContent || '').trim();
       const selected = el.getAttribute('aria-selected') === 'true' ||
         el.getAttribute('aria-checked') === 'true' ||
-        /active|selected|current/i.test(el.className || '');
+        /active|selected|current|bg-primary|border-primary/i.test(el.className || '');
       pushServer(el.getAttribute('data-id') || idx, label, selected);
 
       if (targetServer && !win.__vbClickedTarget && label.toLowerCase().includes(targetServer.toLowerCase())) {
@@ -118,9 +147,9 @@
       }
     });
 
-    // 3. Fallback search across all buttons if targetServer wasn't in class-matched list
+    // 3. Fallback search across all buttons if targetServer was passed
     if (targetServer && !win.__vbClickedTarget) {
-      const matchBtn = allButtons.find(b => {
+      const matchBtn = buttons.find(b => {
         const t = (b.textContent || '').trim().toLowerCase();
         return t === targetServer.toLowerCase() || t.includes(targetServer.toLowerCase());
       });
@@ -130,7 +159,7 @@
       }
     }
 
-    // 4. Media tags
+    // 4. Media elements
     doc.querySelectorAll('video, source').forEach(v => {
       if (v.src) pushMedia(v.src, 'stream', targetServer || '');
     });
@@ -138,6 +167,32 @@
       if (t.src) pushMedia(t.src, 'sub', (targetServer ? targetServer + '|' : '') + (t.label || 'Subtitle'));
     });
   }
+
+  // Attach early hook to #vidbolt-player iframe the instant its contentWindow exists
+  function attachIframeEarly(targetServer) {
+    const ifr = document.getElementById('vidbolt-player') || document.querySelector('iframe');
+    if (!ifr) return;
+    try {
+      if (ifr.contentWindow) hookFrameNetwork(ifr.contentWindow, targetServer);
+      if (!ifr.__vbLoadHooked) {
+        ifr.__vbLoadHooked = true;
+        ifr.addEventListener('load', () => {
+          try {
+            if (ifr.contentWindow) {
+              hookFrameNetwork(ifr.contentWindow, targetServer);
+              const d = ifr.contentDocument || ifr.contentWindow.document;
+              if (d) scanDocument(d, ifr.contentWindow, targetServer);
+            }
+          } catch (_) {}
+        });
+      }
+    } catch (_) {}
+  }
+
+  window.addEventListener('message', (ev) => {
+    if (typeof ev.data === 'string') parseAnyJson(ev.data, window.__vbTarget || '');
+    else if (ev.data && typeof ev.data === 'object') parseAnyJson(JSON.stringify(ev.data), window.__vbTarget || '');
+  });
 
   window.__SiteResolver = {
     prepareUrl: (rawUrl) => {
@@ -151,10 +206,10 @@
       }
     },
     tick(targetServer) {
-      // Scan top document
+      window.__vbTarget = targetServer || '';
+      attachIframeEarly(targetServer);
       scanDocument(document, window, targetServer);
 
-      // Dive directly into #vidbolt-player iframe (now same-origin!)
       const ifr = document.getElementById('vidbolt-player') || document.querySelector('iframe');
       if (ifr) {
         try {
