@@ -207,21 +207,25 @@
       }
     }
 
-    if (hasServerSheetOpen) {
+        if (hasServerSheetOpen) {
+      let anySelected = false;
       validServerItems.forEach((el, idx) => {
         const label = (el.getAttribute('data-server') || el.getAttribute('data-provider') || el.textContent || '').trim();
         const selected = el.getAttribute('aria-selected') === 'true' ||
           el.getAttribute('aria-checked') === 'true' ||
           /active|selected|current|bg-primary|border-primary/i.test(el.className || '');
-        pushServer(el.getAttribute('data-id') || idx, label, selected);
+        if (selected) anySelected = true;
+        pushServer(el.getAttribute('data-id') || idx, label, selected || (!anySelected && idx === 0));
 
         if (targetServer && !win.__vbClickedTarget && label.toLowerCase().includes(targetServer.toLowerCase())) {
           win.__vbClickedTarget = true;
           win.__vbClickTime = Date.now();
+          try { AndroidBridge.onServer(el.getAttribute('data-id') || String(idx), label, true); } catch (_) {}
           dispatchRealClick(el, win);
         }
       });
     }
+
 
     if (targetServer && !win.__vbClickedTarget) {
       const matchBtn = buttons.find(b => {
