@@ -23,10 +23,11 @@
   }
 
   function promoteToMasterHls(url) {
-    // Convert video-only sub-playlists like .../v/main/video/720p/index.m3u8 into master playlist so audio tracks are preserved
-    return url
-      .replace(/\/video\/\d+p\/index\.m3u8/i, '/index.m3u8')
-      .replace(/\/(tiles_|video_|track_|audio_)[^/]+\.m3u8/i, '/index.m3u8');
+    // vidbolt.cymru uses master.m3u8 at the /v/main/ level, while sub-variants use /video/720p/index.m3u8
+    if (/\/video\/\d+p\/index\.m3u8/i.test(url)) {
+      return url.replace(/\/video\/\d+p\/index\.m3u8/i, '/master.m3u8');
+    }
+    return url.replace(/\/(tiles_|video_|track_|audio_)[^/]+\.m3u8/i, '/index.m3u8');
   }
 
   function isSubPlaylistOnly(url) {
@@ -164,7 +165,6 @@
     if (!doc || !doc.body) return;
     hookFrameNetwork(win, targetServer);
 
-    // Wake up auto-hidden player controls before probing buttons
     const vid = doc.querySelector('video');
     if (vid && !win.__vbClickedTarget) {
       dispatchRealClick(vid, win);
