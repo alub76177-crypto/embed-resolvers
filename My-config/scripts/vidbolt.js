@@ -4,6 +4,18 @@
 
   const seenStreams = new Set();
   const seenServers = new Set();
+  let initialStreamUrl = '';
+
+  function isNoiseLabel(text) {
+    const t = (text || '').trim();
+    if (!t || t.length < 2 || t.length > 30) return true;
+    // Filter playback speed (0.5x, 1.25x, 2x, Normal), aspect ratio (Fit, Fill, Stretch), subtitles (Off), and Seasons/Episodes
+    if (/^\d+(\.\d+)?x$/i.test(t)) return true;
+    if (/^(normal|fit|fill|stretch|zoom|off|on|auto|none|default|play|pause|settings|quality|subtitles|captions|cc|audio|1080p|720p|480p|360p|close|cancel|server|servers|source|sources|back|next|prev|previous|episodes|seasons)$/i.test(t)) return true;
+    if (/^(season|episode|ep|s|e)\s*\d+$/i.test(t)) return true;
+    if (/^\d{1,4}$/.test(t)) return true;
+    return false;
+  }
 
   function pushMedia(url, type, label) {
     if (!url || typeof url !== 'string') return;
@@ -18,8 +30,7 @@
 
   function pushServer(id, name, isSelected) {
     const clean = (name || '').trim().replace(/\s+/g, ' ');
-    if (!clean || clean.length < 2 || clean.length > 40) return;
-    if (/^(play|pause|settings|quality|subtitles|cc|audio|auto|1080p|720p|480p|360p|close|cancel|server|servers|source|sources|back|next|episodes)$/i.test(clean)) return;
+    if (isNoiseLabel(clean)) return;
     const k = clean.toLowerCase();
     if (seenServers.has(k)) return;
     seenServers.add(k);
@@ -50,11 +61,23 @@
     if (!raw || typeof raw !== 'string') return;
     const clean = raw.replace(/\\\//g, '/');
 
+    // When switching servers, wait until target server button is actually clicked
+    if (targetServer && !window.__vbClickedTarget) return;
+
     const m3u8s = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:m3u8|mp4|mpd)(?:\?[^\s"'\\<>]*)?/gi);
-    if (m3u8s) m3u8s.forEach(u => pushMedia(u, 'stream', targetServer || ''));
+    if (m3u8s) {
+      m3u8s.forEach(u => {
+        if (!targetServer && !initialStreamUrl) initialStreamUrl = u;
+        if (!targetServer || u !== initialStreamUrl) {
+          pushMedia(u, 'stream', targetServer || '');
+        }
+      });
+    }
 
     const subs = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:vtt|srt)(?:\?[^\s"'\\<>]*)?/gi);
-    if (subs) subs.forEach(u => pushMedia(u, 'sub', (targetServer ? targetServer + '|' : '') + 'Subtitle'));
+    if (subs) {
+      subs.forEach(u => pushMedia(u, 'sub', (targetServer ? targetServer + '|' : '') + 'Subtitle'));
+    }
 
     try {
       const obj = JSON.parse(clean);
@@ -66,11 +89,13 @@
               const sName = item.name || item.label || item.title || item.server || item.provider || item.source;
               const sId = item.id || item.serverId || item.key || item.slug || idx;
               const sUrl = item.url || item.file || item.src || item.streamUrl || item.link;
-              if (sName && typeof sName === 'string' && sName.length < 35) {
+              if (sName && typeof sName === 'string') {
                 pushServer(sId, sName, Boolean(item.active || item.selected));
               }
               if (sUrl && typeof sUrl === 'string' && /\.(m3u8|mp4|mpd)/i.test(sUrl)) {
-                pushMedia(sUrl, 'stream', sName || targetServer || '');
+                if (!targetServer || (sName && sName.toLowerCase().includes(targetServer.toLowerCase()))) {
+                  pushMedia(sUrl, 'stream', sName || targetServer || '');
+                }
               }
             }
             walk(item);
@@ -117,25 +142,38 @@
     if (!doc || !doc.body) return;
     hookFrameNetwork(win, targetServer);
 
-    // 1. Click all header/control buttons (VidBolt server switcher is often an SVG icon button without text)
     const buttons = Array.from(doc.querySelectorAll('button, [role="button"]'));
-    if (!win.__vbIconSweepDone && buttons.length > 0) {
-      win.__vbIconSweepDone = true;
-      buttons.forEach(btn => {
+
+    // 1. Open only the server/cloud switcher button (avoid settings/episodes/speed sheets)
+    if (!win.__vbMenuOpened && buttons.length > 0) {
+      const serverOpener = buttons.find(btn => {
         const txt = (btn.textContent || btn.getAttribute('aria-label') || btn.getAttribute('title') || '').toLowerCase();
-        // Avoid clicking mute/fullscreen/settings if labeled, click server/cloud/list or unlabeled icon buttons
-        if (!/mute|volume|fullscreen|pip|caption|subtitle|quality|speed|forward|rewind|pause/i.test(txt)) {
-          dispatchRealClick(btn, win);
-        }
+        return txt.includes('server') || txt.includes('source') || txt.includes('provider') || txt.includes('orion');
       });
+      if (serverOpener) {
+        win.__vbMenuOpened = true;
+        dispatchRealClick(serverOpener, win);
+      } else if (!win.__vbFallbackOpenerTried) {
+        // Click top-right SVG icon buttons (where VidBolt places the server cloud icon)
+        win.__vbFallbackOpenerTried = true;
+        buttons.forEach(btn => {
+          const rect = btn.getBoundingClientRect();
+          const txt = (btn.textContent || btn.getAttribute('aria-label') || '').trim();
+          if (!txt && rect.top >= 0 && rect.top < 120 && rect.left > (win.innerWidth * 0.45)) {
+            dispatchRealClick(btn, win);
+          }
+        });
+      }
     }
 
-    // 2. Collect all server list items once drawer/sheet opens
+    // 2. Scan sheet/menu items and filter out speed/fit/episode noise
     const candidates = doc.querySelectorAll(
-      '[data-server], [data-provider], [data-source], [role="menuitem"], [role="option"], [class*="server" i] button, [class*="server" i] [role="button"], [class*="source" i] button, [class*="sheet" i] button, [class*="drawer" i] button, [class*="modal" i] button, ul li button, ul li[role="button"]'
+      '[data-server], [data-provider], [data-source], [role="menuitem"], [role="option"], [class*="server" i] button, [class*="server" i] [role="button"], [class*="source" i] button, [class*="sheet" i] button, [class*="drawer" i] button'
     );
     candidates.forEach((el, idx) => {
       const label = (el.getAttribute('data-server') || el.getAttribute('data-provider') || el.textContent || '').trim();
+      if (isNoiseLabel(label)) return;
+
       const selected = el.getAttribute('aria-selected') === 'true' ||
         el.getAttribute('aria-checked') === 'true' ||
         /active|selected|current|bg-primary|border-primary/i.test(el.className || '');
@@ -143,23 +181,29 @@
 
       if (targetServer && !win.__vbClickedTarget && label.toLowerCase().includes(targetServer.toLowerCase())) {
         win.__vbClickedTarget = true;
+        win.__vbClickTime = Date.now();
         dispatchRealClick(el, win);
       }
     });
 
-    // 3. Fallback search across all buttons if targetServer was passed
+    // 3. Fallback search across all buttons if targetServer wasn't matched yet
     if (targetServer && !win.__vbClickedTarget) {
       const matchBtn = buttons.find(b => {
         const t = (b.textContent || '').trim().toLowerCase();
-        return t === targetServer.toLowerCase() || t.includes(targetServer.toLowerCase());
+        return !isNoiseLabel(t) && (t === targetServer.toLowerCase() || t.includes(targetServer.toLowerCase()));
       });
       if (matchBtn) {
         win.__vbClickedTarget = true;
+        win.__vbClickTime = Date.now();
         dispatchRealClick(matchBtn, win);
       }
     }
 
-    // 4. Media elements
+    // 4. Media elements (wait 1200ms after switching server so old Orion stream isn't captured)
+    if (targetServer && (!win.__vbClickedTarget || (Date.now() - (win.__vbClickTime || 0)) < 1200)) {
+      return;
+    }
+
     doc.querySelectorAll('video, source').forEach(v => {
       if (v.src) pushMedia(v.src, 'stream', targetServer || '');
     });
@@ -168,7 +212,6 @@
     });
   }
 
-  // Attach early hook to #vidbolt-player iframe the instant its contentWindow exists
   function attachIframeEarly(targetServer) {
     const ifr = document.getElementById('vidbolt-player') || document.querySelector('iframe');
     if (!ifr) return;
