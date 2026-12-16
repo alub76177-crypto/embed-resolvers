@@ -8,7 +8,6 @@
   let probedBtnIndex = 0;
 
   const KNOWN_SERVERS = ['orion', 'celero', 'nova', 'comet', 'callisto', 'quantum', 'vega', 'dracula', 'stray', 'titan', 'atlas', 'apollo', 'zeus', 'phoenix'];
-
   const LANG_WORDS = /\b(english|hindi|spanish|español|french|français|german|deutsch|arabic|portuguese|português|russian|japanese|korean|chinese|mandarin|cantonese|italian|italiano|turkish|indonesian|vietnamese|thai|polish|dutch|swedish|norwegian|danish|finnish|greek|hebrew|czech|hungarian|romanian|ukrainian|malay|tamil|telugu|bengali|marathi|urdu|punjabi|gujarati|original|dub|dubbed|sub|subtitles?|captions?|audio|track|stereo|surround|5\.1|aac|cc|sdh|forced)\b/i;
 
   function isNoiseLabel(text) {
@@ -23,11 +22,28 @@
     return false;
   }
 
+  function promoteToMasterHls(url) {
+    // Convert video-only sub-playlists like .../v/main/video/720p/index.m3u8 into master playlist so audio tracks are preserved
+    return url
+      .replace(/\/video\/\d+p\/index\.m3u8/i, '/index.m3u8')
+      .replace(/\/(tiles_|video_|track_|audio_)[^/]+\.m3u8/i, '/index.m3u8');
+  }
+
+  function isSubPlaylistOnly(url) {
+    return /\/(video|audio)\/\d+p\/index\.m3u8/i.test(url) || /\/(audio|seg|chunk|frag)-/i.test(url);
+  }
+
   function pushMedia(url, type, label) {
     if (!url || typeof url !== 'string') return;
     if (url.startsWith('blob:') || url.startsWith('data:')) return;
-    const clean = url.replace(/\\\//g, '/').trim();
+    let clean = url.replace(/\\\//g, '/').trim();
     if (/\.(php|html|htm)(\?|$)/i.test(clean)) return;
+
+    if (type === 'stream') {
+      clean = promoteToMasterHls(clean);
+      if (isSubPlaylistOnly(clean)) return;
+    }
+
     const key = type + '|' + clean + '|' + (label || '');
     if (seenStreams.has(key)) return;
     seenStreams.add(key);
@@ -72,9 +88,10 @@
     const m3u8s = clean.match(/https?:\/\/[^\s"'\\<>]+\.(?:m3u8|mp4|mpd)(?:\?[^\s"'\\<>]*)?/gi);
     if (m3u8s) {
       m3u8s.forEach(u => {
-        if (!targetServer && !initialStreamUrl) initialStreamUrl = u;
-        if (!targetServer || u !== initialStreamUrl) {
-          pushMedia(u, 'stream', targetServer || '');
+        const master = promoteToMasterHls(u);
+        if (!targetServer && !initialStreamUrl) initialStreamUrl = master;
+        if (!targetServer || master !== initialStreamUrl) {
+          pushMedia(master, 'stream', targetServer || '');
         }
       });
     }
@@ -147,6 +164,12 @@
     if (!doc || !doc.body) return;
     hookFrameNetwork(win, targetServer);
 
+    // Wake up auto-hidden player controls before probing buttons
+    const vid = doc.querySelector('video');
+    if (vid && !win.__vbClickedTarget) {
+      dispatchRealClick(vid, win);
+    }
+
     const buttons = Array.from(doc.querySelectorAll('button, [role="button"]'));
 
     const sheetItems = Array.from(doc.querySelectorAll(
@@ -158,13 +181,11 @@
       return !isNoiseLabel(lbl);
     });
 
-    // Check if the currently open sheet actually contains server names (not audio/subtitle tracks)
     const hasServerSheetOpen = validServerItems.some(el => {
       const lbl = (el.getAttribute('data-server') || el.textContent || '').trim().toLowerCase();
       return el.hasAttribute('data-server') || KNOWN_SERVERS.some(k => lbl.includes(k));
     });
 
-    // Probe top-bar icon buttons one by one until the actual Server sheet opens
     if (!hasServerSheetOpen && buttons.length > 0 && !win.__vbClickedTarget) {
       const namedOpener = buttons.find(btn => {
         const txt = (btn.textContent || btn.getAttribute('aria-label') || btn.getAttribute('title') || '').toLowerCase();
@@ -176,7 +197,7 @@
         const topIconButtons = buttons.filter(btn => {
           const rect = btn.getBoundingClientRect();
           const txt = (btn.textContent || btn.getAttribute('aria-label') || '').trim();
-          return !txt && rect.width > 0 && rect.top >= 0 && rect.top < 140;
+          return !txt && rect.width > 0 && rect.top >= 0 && rect.top < 150;
         });
         if (topIconButtons.length > 0) {
           const btnToTry = topIconButtons[probedBtnIndex % topIconButtons.length];
@@ -186,7 +207,6 @@
       }
     }
 
-    // Register clean servers & click targetServer
     if (hasServerSheetOpen) {
       validServerItems.forEach((el, idx) => {
         const label = (el.getAttribute('data-server') || el.getAttribute('data-provider') || el.textContent || '').trim();
@@ -203,7 +223,6 @@
       });
     }
 
-    // Direct match fallback across all visible buttons
     if (targetServer && !win.__vbClickedTarget) {
       const matchBtn = buttons.find(b => {
         const t = (b.textContent || '').trim().toLowerCase();
@@ -216,14 +235,16 @@
       }
     }
 
-    // Wait 1200ms after clicking targetServer before reading <video>
     if (targetServer && (!win.__vbClickedTarget || (Date.now() - (win.__vbClickTime || 0)) < 1200)) {
       return;
     }
 
     doc.querySelectorAll('video, source').forEach(v => {
-      if (v.src && (!targetServer || v.src !== initialStreamUrl)) {
-        pushMedia(v.src, 'stream', targetServer || '');
+      if (v.src) {
+        const master = promoteToMasterHls(v.src);
+        if (!targetServer || master !== initialStreamUrl) {
+          pushMedia(master, 'stream', targetServer || '');
+        }
       }
     });
     doc.querySelectorAll('track').forEach(t => {
