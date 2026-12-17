@@ -10,7 +10,7 @@
       "enabled": true,
       "useIframeWrapper": true
     },
-        {
+    {
       "id": "vidrift",
       "name": "Vidrift",
       "script": "vidrift.js",
@@ -20,8 +20,7 @@
       "enabled": true,
       "useIframeWrapper": false
     },
-
-         {
+    {
       "id": "vidsrc",
       "name": "VidSrc",
       "script": "vidsrc.js",
@@ -30,9 +29,7 @@
       "priority": 3,
       "enabled": true,
       "useIframeWrapper": false
-    }, 
- 
-
+    },
     {
       "id": "screenscape",
       "name": "Screenscape",
@@ -48,6 +45,16 @@
       "script": "embed2.js",
       "domains": ["2embed.stream", "2embed.cc", "nontongo.win"],
       "priority": 5,
+      "enabled": true,
+      "useIframeWrapper": false
+    },
+    {
+      "id": "nxsha",
+      "name": "Nxsha",
+      "script": "nxsha.js",
+      "version": 1,
+      "domains": ["nxsha.space"],
+      "priority": 6,
       "enabled": true,
       "useIframeWrapper": false
     },
