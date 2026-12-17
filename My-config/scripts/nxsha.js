@@ -1,5 +1,26 @@
 /**
- * NxSha Advanced Resolver v1.0-NX  (provider: nxsha.space)
+ * NxSha Advanced Resolver v1.1-NX  (provider: nxsha.space)
+ * =========================================================
+ * v1.1 CHANGES (user feedback: "kabhi saare server milte hain kabhi kam;
+ * kai servers choose karne par stream not available"):
+ *  1. VERIFIED-ONLY REPORTING: har source in-page CORS fetch se VERIFY hota
+ *     hai (mpd -> '<MPD' body, m3u8 -> '#EXTM3U', file -> Range GET +
+ *     content-type). Player khud in manifest ko page se fetch karta hai
+ *     (ACAO: nxsha.space allowed) — engine bhi kar sakta hai. DEAD source
+ *     (403/502/404/html-page) dialog me jata hi nahi -> "stream not
+ *     available" khatam. Download-page links (HubCloud/HubDrive — HTML
+ *     pages) bhi generic rule se filter ho jate hain, koi blacklist nahi.
+ *  2. SERVER SIRF TAB ANNOUNCE jab uske >=1 VERIFIED source mile. 0-source
+ *     providers (per-title khali) + cache ke purane names ab tappable nahi.
+ *  3. UNION + RETRY: nxsha backend per-request VARIABLE hai (castle ko ek
+ *     call me 2, agli me 3; movone kabhi 2 kabhi 0). Per-provider 4 attempts
+ *     tak (catch-up passes + jitter); cache hint (kabhi sources the) par 6.
+ *  4. App ki apni captured /api/sources responses bhi VERIFY+announce path
+ *     se guzarti hain (pehle media bhejte the par onServer missing tha —
+ *     isliye count inconsistent dikhta tha).
+ *  5. Cache ab SIRF HINT hai ("is provider ne kabhi sources diye the") —
+ *     direct announce nahi; catch-up us provider ko phir fetch karke sirf
+ *     verified media ke saath hi dikhata hai.
  * =========================================================
  * Ye nxsha.space embed ke liye FULL standalone engine hai — vidbolt engine ke
  * Kotlin contract par hi chalta hai (koi Kotlin change nahi):
@@ -28,29 +49,29 @@
  *  4. _req_ts stale bhi chalega (verified) — engine retry kar sakta hai.
  *  5. URL se ids milte hain: /embed/tv/<tmdbId>/<season>/<episode>
  *                            /embed/movie/<tmdbId>
+ *  6. BACKEND PER-REQUEST VARIABLE: ek hi provider ke liye do calls alag
+ *     alag source count de sakte hain — engine union+retry isliye.
  *
  * ---------------------------------------------------------------
  * "SERVER SWITCH FAIL / OVERLAP NAHI" — design guarantee:
  * ---------------------------------------------------------------
  *  - Engine KOI page click NAHI karta. Saare servers + language variants
- *    DIRECT API se aate hain (27 servers × har source) — dialog me har entry
- *    ek exact stream URL hai. Switch = Kotlin seedha wahi URL play karta hai.
- *    Page-state race, chip-click fail, duplicate-post — kuch possible nahi.
+ *    DIRECT API se aate hain — dialog me har entry ek VERIFIED stream URL.
+ *    Switch = Kotlin seedha wahi URL play karta hai. Page-state race,
+ *    chip-click fail, duplicate-post — kuch possible nahi.
  *  - Label chain: "<ServerName> | <label>" (jaise "Mahalala - [Multi-Lang] |
- *    Arabic sub : 1080p") — BLANK KABHI NAHI (chain: label -> quality ->
- *    "<Server> | Auto" -> last -> "Nxsha").
- *  - Dedupe: (url+label) global — ek hi stream dobara kabhi nahi aata.
- *    Server announce dedupe by scraper — ek hi server do selected=true nahi.
- *  - TARGET mode: target provider ke sources SABSE PEHLE report (Kotlin ka
- *    putIfAbsent race jeet), baaki sirf NAMES.target player ko hijack nahi.
+ *    Arabic sub : 1080p") — BLANK KABHI NAHI.
+ *  - Dedupe: (url+label) global; server announce dedupe by scraper.
+ *  - TARGET mode: target provider ke sources SABSE PEHLE verify+report
+ *    (Kotlin ka putIfAbsent race jeet), baaki background me. No clicks.
  *
- * v1.0-NX reliability (vidbolt v3.2 se aaye patterns):
- *  - API retry + backoff (transient 403/CF par 2 retries), hang watchdog.
- *  - CATCH-UP pass: jin providers ke sources fail hue, dobara try.
- *  - Server-list CACHE union (localStorage, sirf names/labels — URLs signed).
- *  - Passive hooks: app ki apni /api/* calls + introdb (imdb_id capture) +
- *    manifest capture (.m3u8/.mpd) — attribution by URL match.
- *  - Chip DOM scan fallback (naam ke liye) — sirf names, no clicking.
+ * Reliability (vidbolt v3.2 patterns + nxsha-specific):
+ *  - API retry + backoff (transient 403/CF par 3 attempts), hang watchdog.
+ *  - CATCH-UP passes (4 tak, hint-provider par 6 attempts).
+ *  - VERIFY cache (in-memory URL-level + localStorage host-level).
+ *  - Passive hooks: app ki apni /api/* calls + introdb (imdb_id) + manifest
+ *    capture (actual playing attribution).
+ *  - WebCrypto na mile to passive-only mode.
  *
  * File me koi dollar character nahi — Kotlin raw-string template safe.
  */
@@ -223,7 +244,15 @@
     cacheTried: false,
     savedCount: 0,
     manifestSelId: '',
+    probeCache: {},             // url -> {t, ok} (verification cache)
+    attempts: {},               // scraper -> api attempts (cap ke liye)
+    hintCnt: {},                // scraper -> cached count (SIRF hint)
+    verifiedCount: {},          // scraper -> VERIFIED alive sources
+    verifiedUrls: {},           // scraper -> {url: true} (distinct)
+    verifiedOrder: [],          // jis order me verify hue
+    verifyFlight: {},           // scraper -> verify chal raha hai
     catchUps: 0,
+    catchUpAt: 0,
     hooksOn: false,
     imdbTries: 0,
     foundAnyStream: false,
@@ -300,9 +329,11 @@
     br.onMedia(url, t, labelFor(sv && sv.name, src));
   }
   function reportServerNameOnly(sv) {
+    // v1.1: name-only announce HATA diya — bina verified media ke server
+    // dialog me jana hi nahi chahiye ("stream not available" tap isliye hota
+    // tha). Ye function ab sirf internal count ke liye.
     if (!sv || !sv.id) return;
     S.sourceCount[String(sv.id)] = S.sourceCount[String(sv.id)] || 0;
-    announceServer(sv.id, sv.name, false);
   }
 
   // ------------------------------------------------------------------
@@ -369,6 +400,126 @@
   }
 
   // ------------------------------------------------------------------
+  // VERIFY LAYER (v1.1) — har source ko page ke andar se CORS fetch karke
+  // check karo (player khud aise hi manifest fetch karta hai). Dead source
+  // (403/502/404/HTML page) dialog me jata hi nahi.
+  // ------------------------------------------------------------------
+  var PROBE_KEY = 'nxsha:vprobe:v1';
+  var VERIFY_TTL_OK = 10 * 60 * 1000;
+  var VERIFY_TTL_DEAD = 5 * 60 * 1000;
+  function probeMap() {
+    try {
+      const ls = window.localStorage;
+      if (!ls || typeof ls.getItem !== 'function') return {};
+      const raw = ls.getItem(PROBE_KEY);
+      const m = raw ? JSON.parse(raw) : null;
+      return (m && typeof m === 'object' && !Array.isArray(m)) ? m : {};
+    } catch (_) { return {}; }
+  }
+  function hostOf(url) {
+    try { return String(url).split('/')[2] || ''; } catch (_) { return ''; }
+  }
+  function verifySource(url, type) {
+    const now = Date.now();
+    const prev = S.probeCache[url];
+    if (prev && (prev.ok ? (now - prev.t < VERIFY_TTL_OK) : (now - prev.t < VERIFY_TTL_DEAD))) {
+      return Promise.resolve(prev.ok === true);
+    }
+    const host = hostOf(url);
+    const hp = host ? probeMap()[host] : null;
+    if (hp && !hp.ok && (now - hp.t < VERIFY_TTL_DEAD)) {
+      // pura host recently dead tha — turant skip
+      S.probeCache[url] = { t: now, ok: false };
+      return Promise.resolve(false);
+    }
+    const t = String(type || '').toLowerCase();
+    const isMpd = (t === 'mpd' || t === 'dash');
+    const isHls = (t === 'hls' || t === 'm3u8');
+    const isManifest = isMpd || isHls;
+    let ctrl = null;
+    try { if (typeof AbortController === 'function') ctrl = new AbortController(); } catch (_) { ctrl = null; }
+    const timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (_) {} }, 8000) : null;
+    const opts = { credentials: 'omit' };
+    if (ctrl) opts.signal = ctrl.signal;
+    if (!isManifest) opts.headers = { Range: 'bytes=0-1' };
+    return _fetch(url, opts).then(function (r) {
+      const st = r && r.status;
+      if (!st || st >= 400) return false;
+      const ct = (r.headers && typeof r.headers.get === 'function') ? String(r.headers.get('content-type') || '') : '';
+      if (isMpd || isHls) {
+        return r.text().then(function (txt) {
+          const s = String(txt || '').slice(0, 4096);
+          if (isMpd) return s.indexOf('<MPD') >= 0 || /dash\+xml/i.test(ct);
+          return s.indexOf('#EXTM3U') >= 0 || /mpegurl/i.test(ct);
+        }).catch(function () { return false; });
+      }
+      // direct file (mp4/mkv/other): HTML page nahi hona chahiye
+      try { if (r.body && typeof r.body.cancel === 'function') r.body.cancel(); } catch (_) {}
+      if (/text\/html/i.test(ct)) return false;
+      return true;
+    }).catch(function () {
+      return false;
+    }).then(function (ok) {
+      if (timer) { try { clearTimeout(timer); } catch (_) {} }
+      const okb = ok === true;
+      S.probeCache[url] = { t: Date.now(), ok: okb };
+      if (host) {
+        try {
+          const m = probeMap();
+          m[host] = { t: Date.now(), ok: okb };
+          window.localStorage.setItem(PROBE_KEY, JSON.stringify(m));
+        } catch (_) {}
+      }
+      return okb;
+    });
+  }
+  function verifyProviderSources(sv, srcs) {
+    // sequential-ish verify (concurrency 2); pehla ALIVE -> announce + report;
+    // lagatar 3 dead -> provider skip (download-host wall)
+    const playable = (srcs || []).filter(function (x) { return x.url && !x.isEmbed && /^https?:/.test(x.url); });
+    if (!playable.length) return Promise.resolve(0);
+    let deadStreak = 0;
+    let announced = false;
+    let alive = 0;
+    let stop = false;
+    const aliveUrls = [];
+    try {
+      const h0 = hostOf(playable[0].url);
+      if (h0) S.currentUrlHosts[String(sv.id)] = h0;
+    } catch (_) {}
+    return drainList(playable, 2, function (src) {
+      if (stop) return Promise.resolve();
+      return verifySource(src.url, src.type).then(function (ok) {
+        if (!ok) { deadStreak++; if (deadStreak >= 3) stop = true; return; }
+        deadStreak = 0;
+        alive++;
+        aliveUrls.push(String(src.url));
+        if (!announced) {
+          announced = true;
+          const k = String(sv.id).toLowerCase();
+          const tgt = findTarget();
+          const isTgt = !!(tgt && String(tgt.id).toLowerCase() === k);
+          const isPref = !!S.prefId && k === String(S.prefId).toLowerCase();
+          if ((isTgt || isPref) && !S.selectedAnnounced && !S.manifestSelId) {
+            announceServer(sv.id, sv.name, true);
+          } else {
+            announceServer(sv.id, sv.name, false);
+          }
+        }
+        reportSource(sv, src);
+      });
+    }).then(function () {
+      if (alive > 0 && S.verifiedOrder.indexOf(String(sv.id)) < 0) S.verifiedOrder.push(String(sv.id));
+      // per-provider VERIFIED = distinct alive urls is session me (union-safe)
+      if (!S.verifiedUrls[String(sv.id)]) S.verifiedUrls[String(sv.id)] = {};
+      aliveUrls.forEach(function (u) { S.verifiedUrls[String(sv.id)][u] = true; });
+      S.verifiedCount[String(sv.id)] = Object.keys(S.verifiedUrls[String(sv.id)]).length;
+      S.sourceCount[String(sv.id)] = Math.max(S.sourceCount[String(sv.id)] || 0, S.verifiedCount[String(sv.id)]);
+      return alive;
+    });
+  }
+
+  // ------------------------------------------------------------------
   // PASSIVE HOOKS — app ki apni API calls se imdb_id + q tokens + responses,
   // aur manifest (.m3u8/.mpd) capture (attribution by known-source host).
   // ------------------------------------------------------------------
@@ -414,27 +565,42 @@
     if (grew) cacheSave();
   }
   function mergeSourceList(list) {
-    let grew = false;
+    // App ki apni captured sources — ab VERIFY+announce path se (v1.1):
+    // provider group karke verifyProviderSources ko do (announce+media wahi
+    // se, warna onServer missing rehta tha aur count inconsistent dikhta tha)
+    const byProv = {};
     (list || []).forEach(function (x) {
+      if (!x || !x.url) return;
       const prov = String(x.provider || (String(x.id || '').split('-')[0]) || '');
-      const sv = null;
-      // provider naam se server entry dhoondo (nahi hai to naam-only entry banao)
+      if (!prov) return;
+      const norm = {
+        url: String(x.url),
+        label: String(x.label || x.quality || ''),
+        type: String(x.type || '').toLowerCase(),
+        isEmbed: x.isEmbed === true || String(x.type || '').toLowerCase() === 'embed'
+      };
+      (byProv[prov] = byProv[prov] || []).push(norm);
+    });
+    Object.keys(byProv).forEach(function (prov) {
       let found = null;
       S.servers.forEach(function (s2) { if (s2.id === prov) found = s2; });
       if (!found) {
         found = { id: prov, name: prov.charAt(0).toUpperCase() + prov.slice(1), position: 999, quality: '', country: '' };
         S.servers.push(found);
+        S.servers.sort(function (a, b) { return a.position - b.position; });
         S.serversById[prov.toLowerCase()] = true;
-        grew = true;
       }
-      S.sourceCount[found.id] = (S.sourceCount[found.id] || 0) + 1;
-      if (x.url) {
-        try { S.currentUrlHosts[found.id] = String(x.url).split('/')[2]; } catch (_) {}
-        reportSource(found, { url: String(x.url), label: String(x.label || x.quality || ''), type: String(x.type || '') });
-      }
-      grew = true;
+      try {
+        const h = hostOf(byProv[prov][0].url);
+        if (h) S.currentUrlHosts[found.id] = h;
+      } catch (_) {}
+      if (S.verifyFlight[found.id]) return;   // isi provider ka verify chal raha hai
+      S.verifyFlight[found.id] = true;
+      verifyProviderSources(found, byProv[prov]).then(function () {
+        S.verifyFlight[found.id] = false;
+        cacheSave();
+      }).catch(function () { S.verifyFlight[found.id] = false; });
     });
-    if (grew && S.enumDone) cacheSave();
   }
   function hookNetwork() {
     if (S.hooksOn) return;
@@ -493,8 +659,9 @@
   }
 
   // ------------------------------------------------------------------
-  // CHIP DOM SCAN (sirf names — kabhi click nahi). nxsha chips React-side
-  // truncate karta hai ("hguider | ...") — ye fallback labels ke liye.
+  // CHIP DOM SCAN (v1.1: debug-only) — nxsha chips React-side truncate karta
+  // hai ("hguider | ..."). Pehle ye names announce hote the — bina media ke
+  // tappable server ban jate the ("stream not available"). Ab SIRF flag.
   // ------------------------------------------------------------------
   function scanChipNames() {
     if (S.scanTries >= 3 || S.chipsFound) return;
@@ -509,22 +676,10 @@
         const lower = t.toLowerCase();
         if (lower === 'download' || lower === 'auto next' || lower === 'episodes' || lower === 'speed' || lower === 'subtitles' || lower === 'fullscreen') return;
         if (t.indexOf('...') < 0 && t.indexOf('|') < 0 && !/\[multi/i.test(t)) return;
-        // chip hai — naya name? server list me merge (name-only)
-        const nm = (t.slice(-3) === '...' ? t.slice(0, -3) : t).trim();
-        if (!nm || nm.length < 3) return;
-        const exists = S.servers.some(function (sv) { return String(sv.name).toLowerCase() === nm.toLowerCase(); });
-        if (!exists) {
-          S.servers.push({ id: 'chip-' + nm.toLowerCase().replace(/[^a-z0-9]+/g, '-'), name: nm, position: 900, quality: '', country: '' });
-          found++;
-        }
+        found++;
       });
-      if (found > 0) { S.chipsFound = true; announceChipNames(); }
+      if (found > 0) S.chipsFound = true;
     } catch (_) {}
-  }
-  function announceChipNames() {
-    S.servers.forEach(function (sv) {
-      if (String(sv.id).indexOf('chip-') === 0) announceServer(sv.id, sv.name, false);
-    });
   }
 
   // ------------------------------------------------------------------
@@ -584,21 +739,26 @@
     try { window.localStorage.setItem(CACHE_KEY, JSON.stringify(m)); } catch (_) {}
     S.savedCount = list.length;
   }
-  function applyCachedNames() {
+  function applyCachedHints() {
+    // v1.1: cache ab SIRF HINT — announce NAHI. Hint ka matlab: "is provider
+    // ne kabhi sources diye the" -> catch-up usse zyada attempts dega. Server
+    // dialog me tabhi dikhega jab is session me VERIFIED media mile.
     if (S.cacheTried) return;
     S.cacheTried = true;
     const DAY = 24 * 3600 * 1000;
     const cached = cacheLoad(cacheKey(), 14 * DAY).concat(cacheLoad('_g', 30 * DAY));
     if (!cached.length) return;
     cached.forEach(function (r) {
-      const k = String(r[0]).toLowerCase();
+      const id = String(r[0]);
+      const k = id.toLowerCase();
+      const cnt = Number(r[2]) || 0;
+      if (cnt > 0) S.hintCnt[id] = cnt;
       if (!S.serversById[k]) {
         S.serversById[k] = true;
-        S.servers.push({ id: String(r[0]), name: String(r[1]), position: 800, quality: '', country: '' });
+        S.servers.push({ id: id, name: String(r[1]), position: 800, quality: '', country: '' });
       }
-      if (!S.sourceCount[String(r[0])] && Number(r[2]) > 0) S.sourceCount[String(r[0])] = Number(r[2]);
     });
-    S.servers.forEach(function (sv) { announceServer(sv.id, sv.name, false); });
+    S.servers.sort(function (a, b) { return a.position - b.position; });
     cacheSave();
   }
 
@@ -662,22 +822,15 @@
   function fetchProviderSources(sv) {
     const k = String(sv.id).toLowerCase();
     S.triedIds[k] = true;
+    S.attempts[k] = (S.attempts[k] || 0) + 1;
     return apiSources(sv.id).then(function (srcs) {
-      const playable = srcs.filter(function (x) { return x.url && !x.isEmbed && /^https?:/.test(x.url); });
-      S.sourceCount[sv.id] = srcs.length;
-      if (srcs.length) {
-        try {
-          const h = String(srcs[0].url).split('/')[2];
-          if (h) S.currentUrlHosts[sv.id] = h;
-        } catch (_) {}
-        announceServer(sv.id, sv.name, String(sv.id).toLowerCase() === S.prefId);
-        playable.forEach(function (x) { reportSource(sv, x); });
-      } else {
-        announceServer(sv.id, sv.name, false);
-      }
+      const idx = S.failedIds.indexOf(sv.id);
+      if (idx >= 0) S.failedIds.splice(idx, 1);
+      if (!srcs.length) { S.sourceCount[sv.id] = 0; return 0; }   // khali — koi announce nahi
+      return verifyProviderSources(sv, srcs);
     }).catch(function () {
-      S.failedIds.push(sv.id);
-      announceServer(sv.id, sv.name, false);
+      if (S.failedIds.indexOf(sv.id) < 0) S.failedIds.push(sv.id);
+      return 0;
     });
   }
   function startEnumeration() {
@@ -690,15 +843,12 @@
       if (!S.servers.length) throw new Error('empty-list');
       const tgt = findTarget();
       if (tgt) {
-        // TARGET fast path: target ka selected=true announce uske media se PEHLE
-        S.selectedAnnounced = false;
-        announceServer(tgt.id, tgt.name, true);
+        // TARGET fast path: target ka verify+report SABSE PEHLE (baaki background)
         return drainList([tgt], 1, fetchProviderSources).then(function () {
           S.targetHit = true;
           S.enumFlight = false;
           S.enumDone = true;
           if (S.foundAnyStream) cacheSave();
-          // target done -> baaki providers background me bhi (dialog complete)
           const rest = enumOrder().filter(function (sv) { return sv !== tgt; });
           return drainList(rest, 2, fetchProviderSources).then(function () { cacheSave(); });
         });
@@ -706,45 +856,49 @@
       return drainList(enumOrder(), 2, fetchProviderSources).then(function () {
         S.enumFlight = false;
         S.enumDone = true;
-        // actual playing ka selected manifest hook bata chuka hoga; nahi to
-        // pehla jiske sources mile wahi player ka default hota hai
-        if (!S.selectedAnnounced && S.manifestSeen) return;
-        if (!S.selectedAnnounced) {
-          const first = S.servers.filter(function (sv) { return (S.sourceCount[sv.id] || 0) > 0; })[0];
+        // default selected = position-order me pehla VERIFIED provider
+        // (manifest attribution isko override kar deta hai — authoritative)
+        if (!S.selectedAnnounced && !S.manifestSelId) {
+          const first = S.servers.filter(function (sv) { return (S.verifiedCount[sv.id] || 0) > 0; })[0];
           if (first) announceServer(first.id, first.name, true);
         }
         if (S.foundAnyStream) cacheSave();
       });
     }).catch(function () {
-      // TRANSIENT fail — 3 attempts backoff se, uske baad fallbacks
+      // TRANSIENT fail — 3 attempts backoff+jitter se, uske baad hints
       S.enumFlight = false;
       S.enumFails++;
-      S.servers.forEach(function (sv) { announceServer(sv.id, sv.name, false); });
-      if (S.enumTries < 3) { S.retryAt = S.ticks + 3; return; }
+      if (S.enumTries < 3) { S.retryAt = S.ticks + 2 + Math.floor(Math.random() * 3); return; }
       S.enumDone = true;
-      applyCachedNames();
-      scanChipNames();
+      applyCachedHints();   // hint-only — catch-up in providers ko refetch karega
       cacheSave();
     });
   }
   function hungEnumeration() {
     S.enumFlight = false;
     S.enumFails++;
-    if (S.enumTries >= 3) { S.enumDone = true; applyCachedNames(); scanChipNames(); }
+    if (S.enumTries >= 3) { S.enumDone = true; applyCachedHints(); }
     else S.retryAt = S.ticks + 2;
   }
   function catchUpTick() {
+    // UNION+RETRY core: per-provider 4 attempts (cache-hint par 6). nxsha
+    // backend per-request variable hai — ek call me 0, agli me sources.
     if (!S.apiMode || !S.enumDone || S.enumFlight || !S.title) return;
-    if (S.catchUps >= 2) return;
+    if (S.catchUps >= 4 || S.ticks < S.catchUpAt) return;
     const miss = [];
     S.servers.forEach(function (sv) {
       const k = String(sv.id).toLowerCase();
-      const tried = S.triedIds[k];
-      const failed = tried && S.failedIds.indexOf(sv.id) >= 0;
-      if (!tried || failed) miss.push(sv);
+      const att = S.attempts[k] || 0;
+      const cap = (Number(S.hintCnt[sv.id] || 0) > 0) ? 6 : 4;
+      const failed = S.triedIds[k] && S.failedIds.indexOf(sv.id) >= 0;
+      const verified = (S.verifiedCount[sv.id] || 0) > 0;
+      if (verified && !failed) return;   // done — re-verify nahi
+      // untried / failed / tried-but-0-sources (backend variable!) — cap tak retry
+      if (att < cap) miss.push(sv);
     });
     if (!miss.length) return;
     S.catchUps++;
+    S.catchUpAt = S.ticks + 3 + Math.floor(Math.random() * 3);
     S.failedIds = [];
     drainList(miss, 2, fetchProviderSources).then(function () { cacheSave(); });
   }
@@ -767,21 +921,22 @@
     // enum ke baad mile providers (app ki apni API calls se) ya fail hue — catch-up
     catchUpTick();
 
-    // fallbacks: API mar gaya ya WebCrypto nahi — chips + cache
+    // fallbacks: API mar gaya ya WebCrypto nahi — chips scan (debug-only)
     if (!S.target && (S.apiMode === false || (S.enumDone && (S.enumFails >= 3 || !S.foundAnyStream)))) {
       scanChipNames();
     }
     if (!S.cacheTried && (S.enumDone || (S.apiMode === false && (S.ticks >= 10 || S.chipsFound)))) {
-      applyCachedNames();
+      applyCachedHints();
     }
     if (S.servers.length && S.servers.length > S.savedCount &&
         (S.enumDone || S.chipsFound || S.ticks >= 15)) {
       cacheSave();
     }
-    // manifest dikh gaya par selected abhi bhi announce nahi hua — attribution
-    // currentUrlHosts ke bina bhi possible: pehla provider jiske sources hain
-    if (S.manifestSeen && !S.selectedAnnounced && !S.enumFlight && S.enumDone) {
-      const first = S.servers.filter(function (sv) { return (S.sourceCount[sv.id] || 0) > 0; })[0];
+    // default selected (enum ke dauran koi target/pref select nahi hua to):
+    // position-order me pehla VERIFIED provider
+    if (!S.selectedAnnounced && !S.manifestSelId && S.verifiedOrder.length >= 1 &&
+        (S.enumDone || S.verifiedOrder.length >= 1)) {
+      const first = S.servers.filter(function (sv) { return (S.verifiedCount[sv.id] || 0) > 0; })[0];
       if (first) announceServer(first.id, first.name, true);
     }
   }
@@ -791,13 +946,14 @@
   // ------------------------------------------------------------------
   function debugJson() {
     return JSON.stringify({
-      v: '1.0-NX', title: S.title, imdb: S.imdbId, target: S.target, targetHit: S.targetHit,
+      v: '1.1-NX', title: S.title, imdb: S.imdbId, target: S.target, targetHit: S.targetHit,
       apiMode: S.apiMode, subtle: subtleSupport(), tries: S.enumTries, fails: S.enumFails,
       enumDone: S.enumDone, catchUps: S.catchUps, cached: S.savedCount, chips: S.chipsFound || false,
       manifest: S.manifestSeen, servers: S.servers.length,
       sources: Object.keys(S.sourceCount).reduce(function (a, k) { return a + (S.sourceCount[k] || 0); }, 0),
+      verified: Object.keys(S.verifiedCount).reduce(function (a, k) { return a + (S.verifiedCount[k] || 0); }, 0),
       media: Object.keys(S.sentMedia).length,
-      perServer: S.servers.map(function (sv) { return sv.id + ':' + (S.sourceCount[sv.id] || 0); })
+      perServer: S.servers.map(function (sv) { return sv.id + ':' + (S.sourceCount[sv.id] || 0) + 'v' + (S.verifiedCount[sv.id] || 0); })
     });
   }
   window.__SiteResolver = { tick: tick };
