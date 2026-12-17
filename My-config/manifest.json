@@ -59,6 +59,17 @@
       "useIframeWrapper": false
     },
     {
+      "id": "vidcore",
+      "name": "VidCore",
+      "script": "vidcore.js",
+      "version": 1,
+      "domains": ["vidcore.net", "vidcore.pro"],
+      "priority": 7,
+      "enabled": true,
+      "useIframeWrapper": false
+    },
+
+    {
       "id": "universal",
       "name": "Universal",
       "script": "universal.js",
