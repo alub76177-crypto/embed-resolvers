@@ -39,6 +39,13 @@
   // ------------------------------------------------------------------
   // Bridge helpers — every call guarded, Kotlin side kabhi exception nahi dekhna chahiye
   // ------------------------------------------------------------------
+  (function () {
+  if (window.__VidboltLoaded) return;
+  window.__VidboltLoaded = true;
+
+  // ------------------------------------------------------------------
+  // Bridge helpers — every call guarded, Kotlin side kabhi exception nahi dekhna chahiye
+  // ------------------------------------------------------------------
   function bridge() {
     try { return (typeof AndroidBridge !== 'undefined') ? AndroidBridge : null; } catch (_) { return null; }
   }
@@ -212,7 +219,10 @@
     if (!srcs.length) return;                 // naam register ho gaya, stream nahi
 
     const primary = pickPrimary(srcs, st);
-    const primaryUrl = promoteHls(primary.url, primary.kind);
+    let primaryUrl = promoteHls(primary.url, primary.kind);
+    if (st.noReferrer) {
+      primaryUrl += (primaryUrl.indexOf('?') >= 0 ? '&' : '?') + 'vb_nr=1';
+    }
 
     // 2) primary stream — globally dedupe (same URL doosre server ko nahi jayegi).
     //    TARGET mode: non-target streams suppress (Kotlin bhi drop karta hai,
@@ -240,7 +250,10 @@
       Object.keys(byLang).forEach(function (lang) {
         if (extras >= 4) return;
         const best = byLang[lang].filter(function (s) { return sq && normQ(s.quality) === sq; })[0] || byLang[lang][0];
-        const u2 = promoteHls(best.url, best.kind);
+        let u2 = promoteHls(best.url, best.kind);
+        if (st.noReferrer) {
+          u2 += (u2.indexOf('?') >= 0 ? '&' : '?') + 'vb_nr=1';
+        }
         if (S.streamsSent[u2]) return;
         S.streamsSent[u2] = true;
         sendMedia(u2, 'stream', actualName + ' (' + lang + ')');
