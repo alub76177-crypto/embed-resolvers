@@ -63,7 +63,7 @@
       "name": "VidCore",
       "script": "vidcore.js",
       "version": 1,
-      "domains": ["vidcore.net", "vidcore.pro"],
+      "domains": ["vidcore.net", "vidcore.pro", " vidcore.io"],
       "priority": 7,
       "enabled": true,
       "useIframeWrapper": false
