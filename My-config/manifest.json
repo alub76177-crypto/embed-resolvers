@@ -15,7 +15,7 @@
       "name": "Vidrift",
       "script": "vidrift.js",
       "version": 1,
-      "domains": ["vidrift.net", "embed.vidrift.net" "vidcore.io"],
+      "domains": ["vidrift.net", "embed.vidrift.net", "vidcore.io"],
       "priority": 2,
       "enabled": true,
       "useIframeWrapper": false
