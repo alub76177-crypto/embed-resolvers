@@ -68,6 +68,17 @@
       "enabled": true,
       "useIframeWrapper": false
     },
+    {
+      "id": "screenscape",
+      "name": "Screenscape",
+      "script": "screenscape.js",
+      "version": 2,
+      "domains": ["screenscape.fun", "web.screenscape.fun", "screenscape.me"],
+      "priority": 8,
+      "enabled": true,
+      "useIframeWrapper": false
+    },
+
 
 
     {
