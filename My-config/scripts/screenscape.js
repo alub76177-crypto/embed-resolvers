@@ -1,5 +1,5 @@
 /**
- * ScreenScape Resolver v1.0-SS (screenscape.me / screenscape.fun / web.screenscape.fun)
+ * ScreenScape Resolver v1.1-SS (screenscape.me / screenscape.fun / web.screenscape.fun)
  * Contract:
  *   Kotlin -> JS : window.__SiteResolver.tick(targetServer)
  *   JS -> Kotlin : AndroidBridge.onServer(id, name, isSelected)
@@ -19,7 +19,7 @@
     target: '',
     targetClicked: false,
     lastClickTime: 0,
-    menuOpened: false,
+    menuOpenTries: 0,
     netHooked: false,
     parseHooked: false,
     ticks: 0
@@ -42,7 +42,14 @@
 
   function isGarbageLabel(text) {
     if (!text || text.length < 2 || text.length > 40) return true;
-    return /^(play|pause|mute|unmute|fullscreen|exit|settings|quality|auto|subtitles|subtitle|cc|audio|speed|close|cancel|back|next|prev|server|servers|source|sources|download|share|1080p|720p|480p|360p|4k|hd|sd)$/i.test(text);
+    return /^(play|pause|mute|unmute|fullscreen|exit|settings|quality|auto|subtitles|subtitle|cc|audio|speed|close|cancel|back|next|prev|server|servers|source|sources|download|share|1080p|720p|480p|360p|4k|hd|sd|loading|buffering)$/i.test(text);
+  }
+
+  function matchesTarget(label) {
+    if (!S.target) return true;
+    var a = cleanLabel(label).toLowerCase();
+    var b = S.target.toLowerCase();
+    return a === b || a.indexOf(b) >= 0 || b.indexOf(a) >= 0;
   }
 
   function pushServer(id, name, isSelected) {
@@ -89,6 +96,11 @@
       return;
     }
 
+    // Target switch mode: click hone se pehle default stream ko target par report na karein
+    if (S.target && !S.targetClicked) {
+      return;
+    }
+
     if (noReferrer) {
       clean += (clean.indexOf('?') >= 0 ? '&' : '?') + 'vb_nr=1';
     }
@@ -96,7 +108,7 @@
     if (S.seenStreams.has(clean)) return;
     S.seenStreams.add(clean);
 
-    var srvLabel = cleanLabel(label || S.target || S.activeName || 'ScreenScape');
+    var srvLabel = cleanLabel(S.target || label || S.activeName || 'ScreenScape');
     if (S.activeName === 'ScreenScape' && !S.activeAnnounced) {
       pushServer('screenscape', srvLabel, true);
     }
@@ -128,7 +140,7 @@
     var visited = new Set();
 
     function walk(node, hintName, depth) {
-      if (!node || typeof node !== 'object' || depth > 5) return;
+      if (!node || typeof node !== 'object' || depth > 6) return;
       if (visited.has(node)) return;
       visited.add(node);
 
@@ -143,15 +155,19 @@
       var sUrl = node.url || node.file || node.src || node.streamUrl || node.stream || '';
       var noRef = Boolean(node.noReferrer || node.no_referrer);
 
-      if (typeof sName === 'string' && !isGarbageLabel(cleanLabel(sName)) && sUrl) {
-        pushServer(node.id || sName, sName, Boolean(node.selected || node.active));
+      if (typeof sName === 'string' && !isGarbageLabel(cleanLabel(sName))) {
+        if (sUrl || node.id || node.server || node.provider) {
+          pushServer(node.id || sName, sName, Boolean(node.selected || node.active));
+        }
       }
 
       if (typeof sUrl === 'string' && /^https?:\/\//i.test(sUrl)) {
         if (/\.(vtt|srt)(\?|$)/i.test(sUrl)) {
           pushMedia(sUrl, 'sub', sName || fallbackLabel, false);
         } else {
-          pushMedia(sUrl, 'stream', sName || fallbackLabel, noRef);
+          if (!S.target || matchesTarget(sName || fallbackLabel) || S.targetClicked) {
+            pushMedia(sUrl, 'stream', sName || fallbackLabel, noRef);
+          }
         }
       }
 
@@ -267,23 +283,27 @@
   }
 
   function scanDomServers() {
-    var allButtons = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"]'));
+    var allButtons = Array.prototype.slice.call(
+      document.querySelectorAll('button, [role="button"], [role="tab"]')
+    );
 
-    if (!S.menuOpened) {
+    var items = document.querySelectorAll(
+      '[data-server], [data-provider], [data-source], [role="menuitem"], [role="option"], [class*="server" i] button, [class*="server" i] [role="button"], [class*="server" i] li, [class*="source" i] button, [class*="provider" i] button'
+    );
+
+    // Jab tak server items na dikhein, max 4 baar menu opener button click try karein
+    if (items.length < 2 && S.menuOpenTries < 4) {
       for (var i = 0; i < allButtons.length; i++) {
         var b = allButtons[i];
         var t = (b.textContent || b.getAttribute('aria-label') || b.getAttribute('title') || '').toLowerCase();
         if (t.indexOf('server') >= 0 || t.indexOf('source') >= 0 || t.indexOf('provider') >= 0) {
-          S.menuOpened = true;
+          S.menuOpenTries++;
           dispatchRealClick(b);
           break;
         }
       }
     }
 
-    var items = document.querySelectorAll(
-      '[data-server], [data-provider], [data-source], [role="menuitem"], [role="option"], [class*="server" i] button, [class*="server" i] [role="button"], [class*="source" i] button, [class*="provider" i] button'
-    );
     for (var j = 0; j < items.length; j++) {
       var el = items[j];
       var label = cleanLabel(el.getAttribute('data-server') || el.getAttribute('data-provider') || el.textContent || '');
@@ -293,7 +313,7 @@
         /active|selected|current/i.test(String(el.className || ''));
       pushServer(el.getAttribute('data-id') || ('ss_' + j), label, selected);
 
-      if (S.target && !S.targetClicked && label.toLowerCase().indexOf(S.target.toLowerCase()) >= 0) {
+      if (S.target && !S.targetClicked && matchesTarget(label)) {
         S.targetClicked = true;
         S.lastClickTime = Date.now();
         S.activeName = label;
@@ -301,10 +321,26 @@
         dispatchRealClick(el);
       }
     }
+
+    // Fallback: agar class match na ho to saare buttons me target dhoondhein
+    if (S.target && !S.targetClicked) {
+      for (var k = 0; k < allButtons.length; k++) {
+        var btn = allButtons[k];
+        var lbl = cleanLabel(btn.textContent || '');
+        if (!isGarbageLabel(lbl) && matchesTarget(lbl)) {
+          S.targetClicked = true;
+          S.lastClickTime = Date.now();
+          S.activeName = lbl;
+          pushServer('ss_btn_' + k, lbl, true);
+          dispatchRealClick(btn);
+          break;
+        }
+      }
+    }
   }
 
   function scanMediaElements() {
-    if (S.target && (!S.targetClicked || (Date.now() - S.lastClickTime) < 1200)) return;
+    if (S.target && (!S.targetClicked || (Date.now() - S.lastClickTime) < 1500)) return;
     var els = document.querySelectorAll('video, source');
     for (var i = 0; i < els.length; i++) {
       var src = els[i].currentSrc || els[i].src || '';
