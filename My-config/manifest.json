@@ -34,11 +34,13 @@
       "id": "screenscape",
       "name": "Screenscape",
       "script": "screenscape.js",
-      "domains": ["screenscape.fun", "screenscape.me"],
+      "version": 2,
+      "domains": ["screenscape.fun", "web.screenscape.fun", "screenscape.me"],
       "priority": 4,
       "enabled": true,
       "useIframeWrapper": false
     },
+    
     {
       "id": "embed2",
       "name": "2Embed",
@@ -68,19 +70,7 @@
       "enabled": true,
       "useIframeWrapper": false
     },
-    {
-      "id": "screenscape",
-      "name": "Screenscape",
-      "script": "screenscape.js",
-      "version": 2,
-      "domains": ["screenscape.fun", "web.screenscape.fun", "screenscape.me"],
-      "priority": 8,
-      "enabled": true,
-      "useIframeWrapper": false
-    },
-
-
-
+    
     {
       "id": "universal",
       "name": "Universal",
