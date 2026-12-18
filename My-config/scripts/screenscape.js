@@ -1,9 +1,6 @@
 /**
- * ScreenScape Resolver v1.1-SS (screenscape.me / screenscape.fun / web.screenscape.fun)
- * Contract:
- *   Kotlin -> JS : window.__SiteResolver.tick(targetServer)
- *   JS -> Kotlin : AndroidBridge.onServer(id, name, isSelected)
- *                  AndroidBridge.onMedia(url, type, serverLabel)
+ * ScreenScape Resolver v1.2-SS (screenscape.me / screenscape.fun / web.screenscape.fun)
+ * Fix: Prevents TMDB season/episode/character names from polluting server list.
  */
 (function () {
   'use strict';
@@ -35,14 +32,27 @@
   }
 
   function cleanLabel(name) {
-    return String(name || '')
-      .replace(/\s+/g, ' ')
-      .trim();
+    return String(name || '').replace(/\s+/g, ' ').trim();
   }
 
   function isGarbageLabel(text) {
-    if (!text || text.length < 2 || text.length > 40) return true;
-    return /^(play|pause|mute|unmute|fullscreen|exit|settings|quality|auto|subtitles|subtitle|cc|audio|speed|close|cancel|back|next|prev|server|servers|source|sources|download|share|1080p|720p|480p|360p|4k|hd|sd|loading|buffering)$/i.test(text);
+    if (!text || text.length < 2 || text.length > 32) return true;
+    if (/^(play|pause|mute|unmute|fullscreen|exit|settings|quality|auto|subtitles|subtitle|cc|audio|speed|close|cancel|back|next|prev|server|servers|source|sources|download|share|1080p|720p|480p|360p|4k|hd|sd|loading|buffering|overview|cast|episodes?|seasons?|trailers?)$/i.test(text)) {
+      return true;
+    }
+    // Filter out season / episode numbers like "Season 1", "Episode 2", "S1 E1", "Ep 3"
+    if (/^(season|episode|ep|s\d+\s*e\d+|s\d+|e\d+)\b/i.test(text)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isStreamUrl(u) {
+    if (!u || typeof u !== 'string') return false;
+    var clean = u.replace(/\\\//g, '/').trim();
+    if (!/^https?:\/\//i.test(clean)) return false;
+    if (/\.(ts|m4s|png|jpg|jpeg|webp|gif|svg|woff2?|css|js|vtt|srt)(\?|$)/i.test(clean)) return false;
+    return /\.(m3u8|mp4|mpd|mkv)(\?|$)/i.test(clean) || /\/(master|playlist|manifest|index)(\?|$)/i.test(clean);
   }
 
   function matchesTarget(label) {
@@ -91,12 +101,9 @@
       return;
     }
 
-    if (/\.(ts|m4s|png|jpg|jpeg|webp|gif|svg|woff2?|css|js)(\?|$)/i.test(clean)) return;
-    if (!/\.(m3u8|mp4|mpd|mkv)(\?|$)/i.test(clean) && !/\/(master|playlist|manifest|index)(\?|$)/i.test(clean)) {
-      return;
-    }
+    if (!isStreamUrl(clean)) return;
 
-    // Target switch mode: click hone se pehle default stream ko target par report na karein
+    // Target switch mode: wait until target button is clicked
     if (S.target && !S.targetClicked) {
       return;
     }
@@ -109,6 +116,7 @@
     S.seenStreams.add(clean);
 
     var srvLabel = cleanLabel(S.target || label || S.activeName || 'ScreenScape');
+    if (isGarbageLabel(srvLabel)) srvLabel = 'ScreenScape';
     if (S.activeName === 'ScreenScape' && !S.activeAnnounced) {
       pushServer('screenscape', srvLabel, true);
     }
@@ -140,7 +148,7 @@
     var visited = new Set();
 
     function walk(node, hintName, depth) {
-      if (!node || typeof node !== 'object' || depth > 6) return;
+      if (!node || typeof node !== 'object' || depth > 5) return;
       if (visited.has(node)) return;
       visited.add(node);
 
@@ -151,24 +159,26 @@
         return;
       }
 
-      var sName = node.name || node.label || node.server || node.provider || node.title || hintName || fallbackLabel || '';
-      var sUrl = node.url || node.file || node.src || node.streamUrl || node.stream || '';
-      var noRef = Boolean(node.noReferrer || node.no_referrer);
-
-      if (typeof sName === 'string' && !isGarbageLabel(cleanLabel(sName))) {
-        if (sUrl || node.id || node.server || node.provider) {
-          pushServer(node.id || sName, sName, Boolean(node.selected || node.active));
-        }
+      // Skip TMDB cast/episode/season objects explicitly
+      if (node.character || node.cast_id || node.episode_number !== undefined || node.season_number !== undefined) {
+        return;
       }
 
-      if (typeof sUrl === 'string' && /^https?:\/\//i.test(sUrl)) {
-        if (/\.(vtt|srt)(\?|$)/i.test(sUrl)) {
-          pushMedia(sUrl, 'sub', sName || fallbackLabel, false);
-        } else {
-          if (!S.target || matchesTarget(sName || fallbackLabel) || S.targetClicked) {
-            pushMedia(sUrl, 'stream', sName || fallbackLabel, noRef);
-          }
+      var rawUrl = node.url || node.file || node.src || node.streamUrl || node.stream || '';
+      var hasValidStream = isStreamUrl(rawUrl);
+      var sName = node.server || node.provider || node.label || node.name || hintName || fallbackLabel || '';
+      var noRef = Boolean(node.noReferrer || node.no_referrer);
+
+      // Only register as a server if it ACTUALLY has a valid playable stream URL
+      if (hasValidStream) {
+        var cleanName = cleanLabel(sName);
+        if (isGarbageLabel(cleanName)) cleanName = fallbackLabel || 'ScreenScape';
+        pushServer(node.id || cleanName, cleanName, Boolean(node.selected || node.active));
+        if (!S.target || matchesTarget(cleanName) || S.targetClicked) {
+          pushMedia(rawUrl, 'stream', cleanName, noRef);
         }
+      } else if (typeof rawUrl === 'string' && /\.(vtt|srt)(\?|$)/i.test(rawUrl)) {
+        pushMedia(rawUrl, 'sub', sName || fallbackLabel, false);
       }
 
       if (Array.isArray(node.tracks || node.subtitles)) {
@@ -184,9 +194,11 @@
 
       var keys = Object.keys(node);
       for (var k = 0; k < keys.length; k++) {
-        var val = node[keys[k]];
+        var key = keys[k];
+        if (key === 'cast' || key === 'crew' || key === 'episodes' || key === 'seasons') continue;
+        var val = node[key];
         if (val && typeof val === 'object') {
-          walk(val, sName, depth + 1);
+          walk(val, hasValidStream ? sName : hintName, depth + 1);
         }
       }
     }
@@ -246,6 +258,7 @@
               try {
                 if (!res || typeof res.clone !== 'function') return;
                 if (/\.(ts|m4s|png|jpg|jpeg|webp|css|woff2?)(\?|$)/i.test(reqUrl)) return;
+                if (/tmdb\.org/i.test(reqUrl)) return;
                 res.clone().text().then(function (txt) {
                   if (!txt || txt.length > 2000000) return;
                   var lbl = S.target || S.activeName;
@@ -288,10 +301,9 @@
     );
 
     var items = document.querySelectorAll(
-      '[data-server], [data-provider], [data-source], [role="menuitem"], [role="option"], [class*="server" i] button, [class*="server" i] [role="button"], [class*="server" i] li, [class*="source" i] button, [class*="provider" i] button'
+      '[data-server], [data-provider], [data-source], [class*="server" i] button, [class*="source" i] button, [class*="provider" i] button'
     );
 
-    // Jab tak server items na dikhein, max 4 baar menu opener button click try karein
     if (items.length < 2 && S.menuOpenTries < 4) {
       for (var i = 0; i < allButtons.length; i++) {
         var b = allButtons[i];
@@ -319,22 +331,6 @@
         S.activeName = label;
         pushServer(el.getAttribute('data-id') || ('ss_' + j), label, true);
         dispatchRealClick(el);
-      }
-    }
-
-    // Fallback: agar class match na ho to saare buttons me target dhoondhein
-    if (S.target && !S.targetClicked) {
-      for (var k = 0; k < allButtons.length; k++) {
-        var btn = allButtons[k];
-        var lbl = cleanLabel(btn.textContent || '');
-        if (!isGarbageLabel(lbl) && matchesTarget(lbl)) {
-          S.targetClicked = true;
-          S.lastClickTime = Date.now();
-          S.activeName = lbl;
-          pushServer('ss_btn_' + k, lbl, true);
-          dispatchRealClick(btn);
-          break;
-        }
       }
     }
   }
